@@ -1,0 +1,12 @@
+[package]
+name = "i-lang"
+version = "0.2.0"
+edition = "2021"
+description = "Standalone compiler for the I programming language (.i) emitting modern LLVM IR"
+
+[[bin]]
+name = "i"
+path = "src/main.rs"
+
+[dependencies]
+# Zero external dependencies: pure Rust frontend + direct LLVM IR (.ll) text emission

@@ -1,8 +1,4 @@
-node_modules/
-build/
-dist/
-coverage/
+/target/
+*.ll
+build_*
 .DS_Store
-*.log
-.env*
-!.env.example

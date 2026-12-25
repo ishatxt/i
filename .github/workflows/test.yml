@@ -1,0 +1,40 @@
+name: Test I Language Compiler
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Build i compiler (release)
+        run: cargo build --release
+
+      - name: Compile and run examples/hello.i
+        run: |
+          ./target/release/i build examples/hello.i -o build_hello
+          ./build_hello
+
+      - name: Compile and run examples/speed.i
+        run: |
+          ./target/release/i build examples/speed.i -o build_speed
+          ./build_speed
+
+      - name: Compile and run examples/milestone2.i
+        run: |
+          ./target/release/i build examples/milestone2.i -o build_milestone2
+          ./build_milestone2
