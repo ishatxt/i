@@ -1,0 +1,6 @@
+{
+  "name": "I Studio",
+  "description": "Compiler workbench and Rust LLVM IR source studio for the I programming language (.i).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
