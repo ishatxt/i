@@ -13,6 +13,9 @@ const TYPE_MAPPINGS = [
   { iType: 'float64', llvm: 'double', size: '8 bytes', example: 'rate: float64 = 1.5 (default float)' },
   { iType: 'bool', llvm: 'i1', size: '1 bit', example: 'active = true' },
   { iType: 'str', llvm: 'ptr', size: 'opaque ptr', example: 'name = "Alex"' },
+  { iType: 'list<T>', llvm: 'ptr (%IList)', size: '{ ptr, i64, i64 }', example: 'nums = [10, 20, 30]' },
+  { iType: 'group G', llvm: '%G', size: 'packed fields', example: 'hero = Player(...)' },
+  { iType: 'memory', llvm: 'ptr', size: 'auto-freed bytes', example: 'memory 1024 bytes as box:' },
   { iType: 'void', llvm: 'void', size: '—', example: 'define greet():' },
 ];
 
@@ -21,7 +24,7 @@ export function LanguageGuideView({ onLoadExample }: LanguageGuideViewProps) {
     <div className="max-w-[1040px] w-full mx-auto px-4 md:px-6 py-8 space-y-10">
       <header className="space-y-2 border-b border-slate-200 dark:border-slate-800 pb-6">
         <h1 className="text-2xl md:text-3xl font-semibold tracking-tight text-slate-900 dark:text-slate-100 [text-wrap:balance]">
-          I Language Specification — Milestone 1
+          I Language Specification — Milestone 2
         </h1>
         <p className="text-[15px] leading-relaxed text-slate-600 dark:text-slate-400 max-w-2xl">
           Designed to read more cleanly than Python while lowering straight to modern opaque-pointer LLVM IR compiled with <code className="font-mono text-[13px]">clang -O3</code>.

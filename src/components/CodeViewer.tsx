@@ -2,7 +2,7 @@ import { highlightClass, highlightLine } from '../utils/highlight';
 
 interface CodeViewerProps {
   code: string;
-  language: 'i' | 'llvm' | 'rust' | 'toml' | 'markdown';
+  language: 'i' | 'llvm' | 'rust' | 'toml' | 'markdown' | 'yaml';
   className?: string;
 }
 

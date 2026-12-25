@@ -1,6 +1,6 @@
 export interface ProjectFile {
   path: string;
-  language: 'rust' | 'toml' | 'markdown' | 'i';
+  language: 'rust' | 'toml' | 'markdown' | 'i' | 'yaml';
   description: string;
   content: string;
 }
@@ -9,10 +9,10 @@ export const RUST_PROJECT_FILES: ProjectFile[] = [
   {
     path: 'Cargo.toml',
     language: 'toml',
-    description: 'Cargo manifest for the standalone i-lang compiler (binary name: i)',
+    description: 'Cargo manifest for the standalone i-lang v0.2 compiler (binary name: i)',
     content: `[package]
 name = "i-lang"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Standalone compiler for the I programming language (.i) emitting modern LLVM IR"
 
@@ -25,47 +25,75 @@ path = "src/main.rs"
 `,
   },
   {
+    path: '.github/workflows/test.yml',
+    language: 'yaml',
+    description: 'GitHub Actions workflow testing hello.i, speed.i, and milestone2.i on every push',
+    content: `name: Test I Language Compiler
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Build i compiler (release)
+        run: cargo build --release
+
+      - name: Compile and run examples/hello.i
+        run: |
+          ./target/release/i build examples/hello.i -o build_hello
+          ./build_hello
+
+      - name: Compile and run examples/speed.i
+        run: |
+          ./target/release/i build examples/speed.i -o build_speed
+          ./build_speed
+
+      - name: Compile and run examples/milestone2.i
+        run: |
+          ./target/release/i build examples/milestone2.i -o build_milestone2
+          ./build_milestone2
+`,
+  },
+  {
     path: 'README.md',
     language: 'markdown',
-    description: 'Build and CLI usage instructions for i-lang',
-    content: `# i-lang (v0.1)
+    description: 'Build, Milestone 2 feature overview, and CLI usage instructions',
+    content: `# i-lang (v0.2 — Milestone 2)
 
 Standalone compiler for **I** (\`.i\`), written in zero-dependency Rust.
 Emits clean, modern **LLVM IR (\`.ll\`)** using opaque pointers (\`ptr\`) and invokes \`clang -O3\` to produce native executables.
 
-## Prerequisites
-
-- Rust toolchain (\`rustc\` / \`cargo\`, edition 2021)
-- \`clang\` with LLVM 15+ (opaque pointers enabled by default)
-
-## Build
+## Build & Run
 
 \`\`\`bash
 cargo build --release
+./target/release/i build examples/hello.i -o hello && ./hello
+./target/release/i build examples/speed.i -o speed && ./speed
+./target/release/i build examples/milestone2.i -o milestone2 && ./milestone2
 \`\`\`
 
-## Usage
+## Milestone 2 Features
 
-\`\`\`bash
-# Emit LLVM IR (.ll) and compile natively via clang -O3
-./target/release/i build examples/hello.i -o hello
-./hello
-
-# Emit only LLVM IR (.ll) without running clang
-./target/release/i emit-ir examples/math.i -o math.ll
-
-# Check syntax and types only
-./target/release/i check examples/fib.i
-\`\`\`
-
-## Milestone 1 Features
-
-- \`# comments\` (line and inline)
-- Automatic type inference (\`int64\`, \`float64\`, \`str\`, \`bool\`)
-- Explicit low-level types (\`int32\`, \`int64\`, \`float32\`, \`float64\`, \`bool\`, \`str\`)
-- Output via \`say "Hello, {name}"\` lowered directly to \`@printf\`
-- Indentation-based functions (\`define name(a: int64) -> int64:\` / \`return\`)
-- Control flow (\`if\` / \`elif\` / \`else\`, \`while\`, \`for i in 0..=10\`)
+- Dynamic lists (\`nums = [10, 20, 30]\`, \`.add(val)\`, \`nums[0]\`, \`.len\`, \`repeat item in nums:\`)
+- Custom data groups (\`group Player:\`, named constructors, \`hero.hp -= 10\`)
+- Scoped low-level memory blocks (\`memory 1024 bytes as box:\` with automatic \`@free\`)
+- GitHub Actions workflow (\`.github/workflows/test.yml\`) compiling and running all examples with \`clang -O3\`
 `,
   },
   {
@@ -85,7 +113,7 @@ use std::path::PathBuf;
 use std::process;
 
 fn print_usage() {
-    eprintln!("I Language Compiler v0.1");
+    eprintln!("I Language Compiler v0.2");
     eprintln!();
     eprintln!("Usage:");
     eprintln!("  i build <file.i> [-o <output>]    Emit LLVM IR (.ll) and compile with clang -O3");
@@ -151,7 +179,6 @@ fn main() {
     }
 
     let llvm_ir = codegen::emit_llvm_ir(&program);
-
     let stem = input_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -191,8 +218,8 @@ fn main() {
   {
     path: 'src/ast.rs',
     language: 'rust',
-    description: 'Type definitions, AST nodes, and compiler diagnostics',
-    content: `#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    description: 'Type system, AST nodes, and diagnostics including List, Group, Memory, Repeat, and AssignTarget',
+    content: `#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
     Int32,
     Int64,
@@ -200,7 +227,10 @@ pub enum Type {
     Float64,
     Bool,
     Str,
+    Mem,
     Void,
+    List(Box<Type>),
+    Group(String),
 }
 
 impl Type {
@@ -217,39 +247,52 @@ impl Type {
         }
     }
 
-    pub fn llvm_name(self) -> &'static str {
+    pub fn llvm_name(&self) -> String {
         match self {
-            Self::Int32 => "i32",
-            Self::Int64 => "i64",
-            Self::Float32 => "float",
-            Self::Float64 => "double",
-            Self::Bool => "i1",
-            Self::Str => "ptr",
-            Self::Void => "void",
+            Self::Int32 => "i32".to_string(),
+            Self::Int64 => "i64".to_string(),
+            Self::Float32 => "float".to_string(),
+            Self::Float64 => "double".to_string(),
+            Self::Bool => "i1".to_string(),
+            Self::Str | Self::Mem | Self::List(_) => "ptr".to_string(),
+            Self::Void => "void".to_string(),
+            Self::Group(name) => format!("%{name}"),
         }
     }
 
-    pub fn display_name(self) -> &'static str {
+    pub fn display_name(&self) -> String {
         match self {
-            Self::Int32 => "int32",
-            Self::Int64 => "int64",
-            Self::Float32 => "float32",
-            Self::Float64 => "float64",
-            Self::Bool => "bool",
-            Self::Str => "str",
-            Self::Void => "void",
+            Self::Int32 => "int32".to_string(),
+            Self::Int64 => "int64".to_string(),
+            Self::Float32 => "float32".to_string(),
+            Self::Float64 => "float64".to_string(),
+            Self::Bool => "bool".to_string(),
+            Self::Str => "str".to_string(),
+            Self::Mem => "mem".to_string(),
+            Self::Void => "void".to_string(),
+            Self::List(inner) => format!("list<{}>", inner.display_name()),
+            Self::Group(name) => name.clone(),
         }
     }
 
-    pub fn is_int(self) -> bool {
+    pub fn byte_size(&self) -> i64 {
+        match self {
+            Self::Int32 | Self::Float32 => 4,
+            Self::Int64 | Self::Float64 | Self::Str | Self::Mem | Self::List(_) | Self::Group(_) => 8,
+            Self::Bool => 1,
+            Self::Void => 0,
+        }
+    }
+
+    pub fn is_int(&self) -> bool {
         matches!(self, Self::Int32 | Self::Int64)
     }
 
-    pub fn is_float(self) -> bool {
+    pub fn is_float(&self) -> bool {
         matches!(self, Self::Float32 | Self::Float64)
     }
 
-    pub fn is_numeric(self) -> bool {
+    pub fn is_numeric(&self) -> bool {
         self.is_int() || self.is_float()
     }
 }
@@ -264,12 +307,7 @@ pub struct Diagnostic {
 
 impl Diagnostic {
     pub fn error(line: usize, col: usize, message: impl Into<String>) -> Self {
-        Self {
-            line,
-            col,
-            message: message.into(),
-            hint: None,
-        }
+        Self { line, col, message: message.into(), hint: None }
     }
 }
 
@@ -277,6 +315,12 @@ impl Diagnostic {
 pub enum InterpPart {
     Text(String),
     Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct NamedArg {
+    pub name: Option<String>,
+    pub value: Expr,
 }
 
 #[derive(Debug, Clone)]
@@ -293,16 +337,33 @@ pub enum ExprKind {
     Bool(bool),
     Str(String),
     Interp(Vec<InterpPart>),
+    List(Vec<Expr>),
+    Index { target: Box<Expr>, index: Box<Expr> },
+    Field { target: Box<Expr>, field: String },
+    Method { target: Box<Expr>, name: String, args: Vec<Expr> },
     Ident(String),
     Unary { op: String, operand: Box<Expr> },
     Binary { op: String, left: Box<Expr>, right: Box<Expr> },
-    Call { callee: String, args: Vec<Expr> },
+    Call { callee: String, args: Vec<NamedArg> },
 }
 
 #[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
     pub ty: Type,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupField {
+    pub name: String,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone)]
+pub enum AssignTarget {
+    Ident(String),
+    Field { target: Expr, field: String },
+    Index { target: Expr, index: Expr },
 }
 
 #[derive(Debug, Clone)]
@@ -315,12 +376,16 @@ pub struct Stmt {
 #[derive(Debug, Clone)]
 pub enum StmtKind {
     Var { name: String, annotation: Option<Type>, value: Expr },
+    Assign { target: AssignTarget, op: String, value: Expr },
     Say(Expr),
     Return(Option<Expr>),
     Fn { name: String, params: Vec<Param>, return_type: Type, body: Vec<Stmt> },
+    Group { name: String, fields: Vec<GroupField> },
+    Memory { size: Expr, name: String, body: Vec<Stmt> },
     If { condition: Expr, then_body: Vec<Stmt>, elifs: Vec<(Expr, Vec<Stmt>)>, else_body: Vec<Stmt> },
     While { condition: Expr, body: Vec<Stmt> },
     For { variable: String, start: Expr, end: Expr, inclusive: bool, body: Vec<Stmt> },
+    Repeat { variable: String, iterable: Expr, body: Vec<Stmt> },
     Expr(Expr),
 }
 
@@ -333,7 +398,7 @@ pub struct Program {
   {
     path: 'src/lexer.rs',
     language: 'rust',
-    description: 'Indentation-aware lexer with INDENT/DEDENT emission and string interpolation',
+    description: 'Indentation-aware lexer extended for Milestone 2 keywords, brackets, dot, and compound assignments',
     content: `use crate::ast::Diagnostic;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -359,7 +424,12 @@ pub enum TokenKind {
     Else,
     While,
     For,
+    Repeat,
     In,
+    Group,
+    Memory,
+    Bytes,
+    As,
     And,
     Or,
     Not,
@@ -369,6 +439,10 @@ pub enum TokenKind {
     Slash,
     Percent,
     Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
     EqEq,
     Neq,
     Lt,
@@ -377,11 +451,14 @@ pub enum TokenKind {
     Gte,
     Colon,
     Comma,
+    Dot,
     Arrow,
     DotDot,
     DotDotEq,
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     Newline,
     Indent,
     Dedent,
@@ -406,7 +483,12 @@ fn keyword(word: &str) -> Option<TokenKind> {
         "else" => Some(TokenKind::Else),
         "while" => Some(TokenKind::While),
         "for" => Some(TokenKind::For),
+        "repeat" => Some(TokenKind::Repeat),
         "in" => Some(TokenKind::In),
+        "group" => Some(TokenKind::Group),
+        "memory" => Some(TokenKind::Memory),
+        "bytes" => Some(TokenKind::Bytes),
+        "as" => Some(TokenKind::As),
         "and" => Some(TokenKind::And),
         "or" => Some(TokenKind::Or),
         "not" => Some(TokenKind::Not),
@@ -471,7 +553,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     let mut tokens = Vec::new();
     let mut diags = Vec::new();
     let mut indent_stack: Vec<usize> = vec![0];
-    let mut paren_depth: usize = 0;
+    let mut delim_depth: usize = 0;
 
     let lines: Vec<&str> = source.lines().collect();
 
@@ -490,7 +572,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             continue;
         }
 
-        if paren_depth == 0 {
+        if delim_depth == 0 {
             let top = *indent_stack.last().unwrap_or(&0);
             if indent > top {
                 indent_stack.push(indent);
@@ -613,6 +695,10 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 "!=" => Some(TokenKind::Neq),
                 "<=" => Some(TokenKind::Lte),
                 ">=" => Some(TokenKind::Gte),
+                "+=" => Some(TokenKind::PlusEq),
+                "-=" => Some(TokenKind::MinusEq),
+                "*=" => Some(TokenKind::StarEq),
+                "/=" => Some(TokenKind::SlashEq),
                 _ => None,
             };
             if let Some(kind) = two_kind {
@@ -632,8 +718,11 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 '>' => Some(TokenKind::Gt),
                 ':' => Some(TokenKind::Colon),
                 ',' => Some(TokenKind::Comma),
-                '(' => { paren_depth += 1; Some(TokenKind::LParen) }
-                ')' => { paren_depth = paren_depth.saturating_sub(1); Some(TokenKind::RParen) }
+                '.' => Some(TokenKind::Dot),
+                '(' => { delim_depth += 1; Some(TokenKind::LParen) }
+                ')' => { delim_depth = delim_depth.saturating_sub(1); Some(TokenKind::RParen) }
+                '[' => { delim_depth += 1; Some(TokenKind::LBracket) }
+                ']' => { delim_depth = delim_depth.saturating_sub(1); Some(TokenKind::RBracket) }
                 _ => None,
             };
 
@@ -644,7 +733,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             i += 1;
         }
 
-        if paren_depth == 0 {
+        if delim_depth == 0 {
             tokens.push(Token { kind: TokenKind::Newline, lexeme: "\\n".into(), line: line_no, col: line.len() + 1 });
         }
     }
@@ -662,8 +751,8 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
   {
     path: 'src/parser.rs',
     language: 'rust',
-    description: 'Recursive-descent parser producing a typed AST for Milestone 1 grammar',
-    content: `use crate::ast::{Diagnostic, Expr, ExprKind, InterpPart, Param, Program, Stmt, StmtKind, Type};
+    description: 'Recursive-descent parser supporting lists, groups, named constructors, memory blocks, repeat loops, and compound assigns',
+    content: `use crate::ast::{AssignTarget, Diagnostic, Expr, ExprKind, GroupField, InterpPart, NamedArg, Param, Program, Stmt, StmtKind, Type};
 use crate::lexer::{self, InterpSegment, Token, TokenKind};
 
 struct Parser<'a> {
@@ -678,9 +767,7 @@ impl<'a> Parser<'a> {
     }
 
     fn peek(&self, offset: usize) -> &Token {
-        self.tokens
-            .get(self.pos + offset)
-            .unwrap_or_else(|| self.tokens.last().unwrap())
+        self.tokens.get(self.pos + offset).unwrap_or_else(|| self.tokens.last().unwrap())
     }
 
     fn is_eof(&self) -> bool {
@@ -689,19 +776,12 @@ impl<'a> Parser<'a> {
 
     fn advance(&mut self) -> Token {
         let tok = self.peek(0).clone();
-        if !self.is_eof() {
-            self.pos += 1;
-        }
+        if !self.is_eof() { self.pos += 1; }
         tok
     }
 
     fn match_kind(&mut self, kind: &TokenKind) -> bool {
-        if &self.peek(0).kind == kind {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
+        if &self.peek(0).kind == kind { self.pos += 1; true } else { false }
     }
 
     fn expect(&mut self, kind: TokenKind, message: &str) -> Option<Token> {
@@ -716,6 +796,24 @@ impl<'a> Parser<'a> {
 
     fn skip_newlines(&mut self) {
         while self.match_kind(&TokenKind::Newline) {}
+    }
+
+    fn parse_type(&mut self) -> Option<Type> {
+        let tok = self.peek(0).clone();
+        match tok.kind {
+            TokenKind::Type => {
+                self.advance();
+                Type::from_name(&tok.lexeme)
+            }
+            TokenKind::Ident => {
+                self.advance();
+                Some(Type::Group(tok.lexeme))
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(tok.line, tok.col, format!("expected type name (got '{}')", tok.lexeme)));
+                None
+            }
+        }
     }
 
     fn parse_program(&mut self) -> Program {
@@ -746,9 +844,7 @@ impl<'a> Parser<'a> {
         let mut body = Vec::new();
         self.skip_newlines();
         while !self.is_eof() && !matches!(self.peek(0).kind, TokenKind::Dedent) {
-            if let Some(s) = self.parse_stmt() {
-                body.push(s);
-            }
+            if let Some(s) = self.parse_stmt() { body.push(s); }
             self.skip_newlines();
         }
         self.match_kind(&TokenKind::Dedent);
@@ -775,14 +871,16 @@ impl<'a> Parser<'a> {
                 Some(Stmt { kind: StmtKind::Return(Some(expr)), line: tok.line, col: tok.col })
             }
             TokenKind::Define => self.parse_fn(),
+            TokenKind::Group => self.parse_group(),
+            TokenKind::Memory => self.parse_memory(),
             TokenKind::If => self.parse_if(),
             TokenKind::While => self.parse_while(),
             TokenKind::For => self.parse_for(),
+            TokenKind::Repeat => self.parse_repeat(),
             TokenKind::Ident if matches!(self.peek(1).kind, TokenKind::Colon) => {
                 let name = self.advance();
-                self.advance(); // ':'
-                let ty_tok = self.expect(TokenKind::Type, "expected type name after ':'")?;
-                let ty = Type::from_name(&ty_tok.lexeme).unwrap_or(Type::Int64);
+                self.advance();
+                let ty = self.parse_type()?;
                 self.expect(TokenKind::Eq, "expected '=' after type annotation")?;
                 let value = self.parse_expr()?;
                 self.match_kind(&TokenKind::Newline);
@@ -792,23 +890,97 @@ impl<'a> Parser<'a> {
                     col: name.col,
                 })
             }
-            TokenKind::Ident if matches!(self.peek(1).kind, TokenKind::Eq) => {
-                let name = self.advance();
-                self.advance(); // '='
-                let value = self.parse_expr()?;
-                self.match_kind(&TokenKind::Newline);
-                Some(Stmt {
-                    kind: StmtKind::Var { name: name.lexeme, annotation: None, value },
-                    line: name.line,
-                    col: name.col,
-                })
-            }
             _ => {
-                let expr = self.parse_expr()?;
-                self.match_kind(&TokenKind::Newline);
-                Some(Stmt { kind: StmtKind::Expr(expr), line: tok.line, col: tok.col })
+                let lhs = self.parse_expr()?;
+                let assign_op = match self.peek(0).kind {
+                    TokenKind::Eq => Some("="),
+                    TokenKind::PlusEq => Some("+="),
+                    TokenKind::MinusEq => Some("-="),
+                    TokenKind::StarEq => Some("*="),
+                    TokenKind::SlashEq => Some("/="),
+                    _ => None,
+                };
+                if let Some(op) = assign_op {
+                    self.advance();
+                    let value = self.parse_expr()?;
+                    self.match_kind(&TokenKind::Newline);
+                    match lhs.kind {
+                        ExprKind::Ident(name) if op == "=" => Some(Stmt {
+                            kind: StmtKind::Var { name, annotation: None, value },
+                            line: lhs.line,
+                            col: lhs.col,
+                        }),
+                        ExprKind::Ident(name) => Some(Stmt {
+                            kind: StmtKind::Assign { target: AssignTarget::Ident(name), op: op.to_string(), value },
+                            line: lhs.line,
+                            col: lhs.col,
+                        }),
+                        ExprKind::Field { target, field } => Some(Stmt {
+                            kind: StmtKind::Assign { target: AssignTarget::Field { target: *target, field }, op: op.to_string(), value },
+                            line: lhs.line,
+                            col: lhs.col,
+                        }),
+                        ExprKind::Index { target, index } => Some(Stmt {
+                            kind: StmtKind::Assign { target: AssignTarget::Index { target: *target, index: *index }, op: op.to_string(), value },
+                            line: lhs.line,
+                            col: lhs.col,
+                        }),
+                        _ => {
+                            self.diags.push(Diagnostic::error(lhs.line, lhs.col, "invalid assignment target"));
+                            None
+                        }
+                    }
+                } else {
+                    self.match_kind(&TokenKind::Newline);
+                    Some(Stmt { kind: StmtKind::Expr(lhs), line: tok.line, col: tok.col })
+                }
             }
         }
+    }
+
+    fn parse_group(&mut self) -> Option<Stmt> {
+        let kw = self.advance();
+        let name = self.expect(TokenKind::Ident, "expected group name")?;
+        self.expect(TokenKind::Colon, "expected ':' after group name")?;
+        self.expect(TokenKind::Newline, "expected newline before group fields")?;
+        self.skip_newlines();
+        if !self.match_kind(&TokenKind::Indent) {
+            self.diags.push(Diagnostic::error(kw.line, kw.col, "expected indented group fields"));
+            return None;
+        }
+        let mut fields = Vec::new();
+        self.skip_newlines();
+        while !self.is_eof() && !matches!(self.peek(0).kind, TokenKind::Dedent) {
+            let f = self.expect(TokenKind::Ident, "expected field name")?;
+            self.expect(TokenKind::Colon, "expected ':' after field name")?;
+            let ty = self.parse_type()?;
+            fields.push(GroupField { name: f.lexeme, ty });
+            self.match_kind(&TokenKind::Newline);
+            self.skip_newlines();
+        }
+        self.match_kind(&TokenKind::Dedent);
+        Some(Stmt { kind: StmtKind::Group { name: name.lexeme, fields }, line: kw.line, col: kw.col })
+    }
+
+    fn parse_memory(&mut self) -> Option<Stmt> {
+        let kw = self.advance();
+        let size = self.parse_expr()?;
+        self.expect(TokenKind::Bytes, "expected 'bytes'")?;
+        self.expect(TokenKind::As, "expected 'as'")?;
+        let name = self.expect(TokenKind::Ident, "expected memory handle name")?;
+        self.expect(TokenKind::Colon, "expected ':' before memory block")?;
+        let body = self.parse_block();
+        Some(Stmt { kind: StmtKind::Memory { size, name: name.lexeme, body }, line: kw.line, col: kw.col })
+    }
+
+    fn parse_repeat(&mut self) -> Option<Stmt> {
+        let kw = self.advance();
+        let var = self.expect(TokenKind::Ident, "expected variable after 'repeat'")?;
+        self.expect(TokenKind::In, "expected 'in'")?;
+        let iterable = self.parse_expr()?;
+        self.expect(TokenKind::Colon, "expected ':' after repeat iterable")?;
+        let body = self.parse_block();
+        Some(Stmt { kind: StmtKind::Repeat { variable: var.lexeme, iterable, body }, line: kw.line, col: kw.col })
     }
 
     fn parse_fn(&mut self) -> Option<Stmt> {
@@ -821,30 +993,21 @@ impl<'a> Parser<'a> {
                 let p = self.expect(TokenKind::Ident, "expected parameter name")?;
                 let mut ty = Type::Int64;
                 if self.match_kind(&TokenKind::Colon) {
-                    if let Some(t) = self.expect(TokenKind::Type, "expected parameter type") {
-                        ty = Type::from_name(&t.lexeme).unwrap_or(Type::Int64);
-                    }
+                    if let Some(t) = self.parse_type() { ty = t; }
                 }
                 params.push(Param { name: p.lexeme, ty });
-                if !self.match_kind(&TokenKind::Comma) {
-                    break;
-                }
+                if !self.match_kind(&TokenKind::Comma) { break; }
             }
         }
         self.expect(TokenKind::RParen, "expected ')'")?;
         let return_type = if self.match_kind(&TokenKind::Arrow) {
-            let t = self.expect(TokenKind::Type, "expected return type")?;
-            Type::from_name(&t.lexeme).unwrap_or(Type::Void)
+            self.parse_type().unwrap_or(Type::Void)
         } else {
             Type::Void
         };
         self.expect(TokenKind::Colon, "expected ':' before function body")?;
         let body = self.parse_block();
-        Some(Stmt {
-            kind: StmtKind::Fn { name: name.lexeme, params, return_type, body },
-            line: def.line,
-            col: def.col,
-        })
+        Some(Stmt { kind: StmtKind::Fn { name: name.lexeme, params, return_type, body }, line: def.line, col: def.col })
     }
 
     fn parse_if(&mut self) -> Option<Stmt> {
@@ -867,11 +1030,7 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        Some(Stmt {
-            kind: StmtKind::If { condition, then_body, elifs, else_body },
-            line: kw.line,
-            col: kw.col,
-        })
+        Some(Stmt { kind: StmtKind::If { condition, then_body, elifs, else_body }, line: kw.line, col: kw.col })
     }
 
     fn parse_while(&mut self) -> Option<Stmt> {
@@ -896,11 +1055,7 @@ impl<'a> Parser<'a> {
         let end = self.parse_expr()?;
         self.expect(TokenKind::Colon, "expected ':' after for range")?;
         let body = self.parse_block();
-        Some(Stmt {
-            kind: StmtKind::For { variable: var.lexeme, start, end, inclusive, body },
-            line: kw.line,
-            col: kw.col,
-        })
+        Some(Stmt { kind: StmtKind::For { variable: var.lexeme, start, end, inclusive, body }, line: kw.line, col: kw.col })
     }
 
     fn parse_expr(&mut self) -> Option<Expr> { self.parse_binary(0) }
@@ -917,9 +1072,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 6,
                 _ => break,
             };
-            if prec < min_prec {
-                break;
-            }
+            if prec < min_prec { break; }
             let op = self.advance();
             let right = self.parse_binary(prec + 1)?;
             left = Expr {
@@ -935,13 +1088,40 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(0).kind, TokenKind::Minus | TokenKind::Not) {
             let op = self.advance();
             let operand = self.parse_unary()?;
-            return Some(Expr {
-                line: op.line,
-                col: op.col,
-                kind: ExprKind::Unary { op: op.lexeme, operand: Box::new(operand) },
-            });
+            return Some(Expr { line: op.line, col: op.col, kind: ExprKind::Unary { op: op.lexeme, operand: Box::new(operand) } });
         }
-        self.parse_primary()
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Option<Expr> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            if self.match_kind(&TokenKind::Dot) {
+                let member = self.expect(TokenKind::Ident, "expected field or method name after '.'")?;
+                if self.match_kind(&TokenKind::LParen) {
+                    let mut args = Vec::new();
+                    if !matches!(self.peek(0).kind, TokenKind::RParen) {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if !self.match_kind(&TokenKind::Comma) { break; }
+                        }
+                    }
+                    self.expect(TokenKind::RParen, "expected ')' after method arguments")?;
+                    expr = Expr { line: member.line, col: member.col, kind: ExprKind::Method { target: Box::new(expr), name: member.lexeme, args } };
+                } else {
+                    expr = Expr { line: member.line, col: member.col, kind: ExprKind::Field { target: Box::new(expr), field: member.lexeme } };
+                }
+                continue;
+            }
+            if self.match_kind(&TokenKind::LBracket) {
+                let index = self.parse_expr()?;
+                let end_tok = self.expect(TokenKind::RBracket, "expected ']'")?;
+                expr = Expr { line: end_tok.line, col: end_tok.col, kind: ExprKind::Index { target: Box::new(expr), index: Box::new(index) } };
+                continue;
+            }
+            break;
+        }
+        Some(expr)
     }
 
     fn parse_primary(&mut self) -> Option<Expr> {
@@ -949,13 +1129,11 @@ impl<'a> Parser<'a> {
         match tok.kind {
             TokenKind::Int => {
                 self.advance();
-                let v = tok.lexeme.parse::<i64>().unwrap_or(0);
-                Some(Expr { kind: ExprKind::Int(v), line: tok.line, col: tok.col })
+                Some(Expr { kind: ExprKind::Int(tok.lexeme.parse::<i64>().unwrap_or(0)), line: tok.line, col: tok.col })
             }
             TokenKind::Float => {
                 self.advance();
-                let v = tok.lexeme.parse::<f64>().unwrap_or(0.0);
-                Some(Expr { kind: ExprKind::Float(v), line: tok.line, col: tok.col })
+                Some(Expr { kind: ExprKind::Float(tok.lexeme.parse::<f64>().unwrap_or(0.0)), line: tok.line, col: tok.col })
             }
             TokenKind::Bool => {
                 self.advance();
@@ -974,9 +1152,7 @@ impl<'a> Parser<'a> {
                         InterpSegment::Expr(src) => match lexer::tokenize(&src) {
                             Ok(sub_toks) => {
                                 let mut sub = Parser::new(&sub_toks);
-                                if let Some(e) = sub.parse_expr() {
-                                    parts.push(InterpPart::Expr(e));
-                                }
+                                if let Some(e) = sub.parse_expr() { parts.push(InterpPart::Expr(e)); }
                                 self.diags.extend(sub.diags);
                             }
                             Err(e) => self.diags.extend(e),
@@ -985,16 +1161,34 @@ impl<'a> Parser<'a> {
                 }
                 Some(Expr { kind: ExprKind::Interp(parts), line: tok.line, col: tok.col })
             }
+            TokenKind::LBracket => {
+                self.advance();
+                let mut items = Vec::new();
+                if !matches!(self.peek(0).kind, TokenKind::RBracket) {
+                    loop {
+                        items.push(self.parse_expr()?);
+                        if !self.match_kind(&TokenKind::Comma) { break; }
+                    }
+                }
+                self.expect(TokenKind::RBracket, "expected ']'")?;
+                Some(Expr { kind: ExprKind::List(items), line: tok.line, col: tok.col })
+            }
             TokenKind::Ident => {
                 self.advance();
                 if self.match_kind(&TokenKind::LParen) {
                     let mut args = Vec::new();
                     if !matches!(self.peek(0).kind, TokenKind::RParen) {
                         loop {
-                            args.push(self.parse_expr()?);
-                            if !self.match_kind(&TokenKind::Comma) {
-                                break;
+                            if matches!(self.peek(0).kind, TokenKind::Ident) && matches!(self.peek(1).kind, TokenKind::Colon) {
+                                let name = self.advance();
+                                self.advance();
+                                let value = self.parse_expr()?;
+                                args.push(NamedArg { name: Some(name.lexeme), value });
+                            } else {
+                                let value = self.parse_expr()?;
+                                args.push(NamedArg { name: None, value });
                             }
+                            if !self.match_kind(&TokenKind::Comma) { break; }
                         }
                     }
                     self.expect(TokenKind::RParen, "expected ')' after arguments")?;
@@ -1027,32 +1221,33 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
   {
     path: 'src/typecheck.rs',
     language: 'rust',
-    description: 'Type inference and explicit annotation validation pass',
+    description: 'Type checker validating lists, data groups, named constructors, memory blocks, and compound assignment',
     content: `use std::collections::HashMap;
-use crate::ast::{Diagnostic, Expr, ExprKind, InterpPart, Program, Stmt, StmtKind, Type};
+use crate::ast::{AssignTarget, Diagnostic, Expr, ExprKind, GroupField, InterpPart, Program, Stmt, StmtKind, Type};
 
 struct FnSig {
     params: Vec<Type>,
     return_type: Type,
 }
 
-fn is_assignable(target: Type, value: Type) -> bool {
+fn is_assignable(target: &Type, value: &Type) -> bool {
     if target == value { return true; }
     if target.is_int() && value.is_int() { return true; }
-    if target == Type::Float64 && (value.is_float() || value.is_int()) { return true; }
-    if target == Type::Float32 && (value == Type::Float32 || value.is_int()) { return true; }
+    if *target == Type::Float64 && (value.is_float() || value.is_int()) { return true; }
+    if *target == Type::Float32 && (*value == Type::Float32 || value.is_int()) { return true; }
     false
 }
 
-fn promote(a: Type, b: Type) -> Type {
-    if a == Type::Float64 || b == Type::Float64 { return Type::Float64; }
-    if a == Type::Float32 || b == Type::Float32 { return Type::Float32; }
-    if a == Type::Int64 || b == Type::Int64 { return Type::Int64; }
+fn promote(a: &Type, b: &Type) -> Type {
+    if *a == Type::Float64 || *b == Type::Float64 { return Type::Float64; }
+    if *a == Type::Float32 || *b == Type::Float32 { return Type::Float32; }
+    if *a == Type::Int64 || *b == Type::Int64 { return Type::Int64; }
     Type::Int32
 }
 
 struct Checker {
     fns: HashMap<String, FnSig>,
+    groups: HashMap<String, Vec<GroupField>>,
     scopes: Vec<HashMap<String, Type>>,
     current_ret: Type,
     in_fn: bool,
@@ -1063,7 +1258,7 @@ impl Checker {
     fn lookup(&self, name: &str) -> Option<Type> {
         for scope in self.scopes.iter().rev() {
             if let Some(t) = scope.get(name) {
-                return Some(*t);
+                return Some(t.clone());
             }
         }
         None
@@ -1077,11 +1272,77 @@ impl Checker {
             ExprKind::Str(_) => Type::Str,
             ExprKind::Interp(parts) => {
                 for part in parts {
-                    if let InterpPart::Expr(e) = part {
-                        self.check_expr(e);
-                    }
+                    if let InterpPart::Expr(e) = part { self.check_expr(e); }
                 }
                 Type::Str
+            }
+            ExprKind::List(items) => {
+                if items.is_empty() {
+                    return Type::List(Box::new(Type::Int64));
+                }
+                let mut elem = self.check_expr(&items[0]);
+                for item in &items[1..] {
+                    let it = self.check_expr(item);
+                    if elem.is_numeric() && it.is_numeric() {
+                        elem = promote(&elem, &it);
+                    } else if elem != it {
+                        self.diags.push(Diagnostic::error(
+                            item.line,
+                            item.col,
+                            format!("list element mismatch: expected {}, got {}", elem.display_name(), it.display_name()),
+                        ));
+                    }
+                }
+                Type::List(Box::new(elem))
+            }
+            ExprKind::Index { target, index } => {
+                let tt = self.check_expr(target);
+                let it = self.check_expr(index);
+                if !it.is_int() {
+                    self.diags.push(Diagnostic::error(index.line, index.col, "index must be an integer"));
+                }
+                match tt {
+                    Type::Mem => Type::Int64,
+                    Type::List(elem) => *elem,
+                    other => {
+                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("cannot index type {}", other.display_name())));
+                        Type::Int64
+                    }
+                }
+            }
+            ExprKind::Field { target, field } => {
+                let tt = self.check_expr(target);
+                match tt {
+                    Type::List(_) if field == "len" => Type::Int64,
+                    Type::Group(name) => {
+                        let found = self.groups.get(&name).and_then(|fs| fs.iter().find(|f| &f.name == field)).map(|f| f.ty.clone());
+                        match found {
+                            Some(t) => t,
+                            None => {
+                                self.diags.push(Diagnostic::error(expr.line, expr.col, format!("group '{name}' has no field '{field}'")));
+                                Type::Int64
+                            }
+                        }
+                    }
+                    other => {
+                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("type {} has no field '{field}'", other.display_name())));
+                        Type::Int64
+                    }
+                }
+            }
+            ExprKind::Method { target, name, args } => {
+                let tt = self.check_expr(target);
+                if let Type::List(elem) = tt {
+                    if name == "add" && args.len() == 1 {
+                        let at = self.check_expr(&args[0]);
+                        if !is_assignable(&elem, &at) {
+                            self.diags.push(Diagnostic::error(args[0].line, args[0].col, format!("cannot add {} to list<{}>", at.display_name(), elem.display_name())));
+                        }
+                        return Type::Void;
+                    }
+                }
+                self.diags.push(Diagnostic::error(expr.line, expr.col, format!("unknown method '{name}()'")));
+                Type::Void
             }
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(t) => t,
@@ -1099,42 +1360,48 @@ impl Checker {
                 let rt = self.check_expr(right);
                 match op.as_str() {
                     "and" | "or" | "==" | "!=" | "<" | "<=" | ">" | ">=" => Type::Bool,
-                    _ if lt.is_numeric() && rt.is_numeric() => promote(lt, rt),
+                    _ if lt.is_numeric() && rt.is_numeric() => promote(&lt, &rt),
                     _ => {
-                        self.diags.push(Diagnostic::error(
-                            expr.line,
-                            expr.col,
-                            format!("operator '{op}' does not support {} and {}", lt.display_name(), rt.display_name()),
-                        ));
+                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("operator '{op}' does not support {} and {}", lt.display_name(), rt.display_name())));
                         Type::Int64
                     }
                 }
             }
             ExprKind::Call { callee, args } => {
-                let sig = self.fns.get(callee).map(|s| (s.params.clone(), s.return_type));
+                if let Some(fields) = self.groups.get(callee).cloned() {
+                    if fields.len() != args.len() {
+                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("group '{callee}' expects {} field(s), got {}", fields.len(), args.len())));
+                    }
+                    for (idx, arg) in args.iter().enumerate() {
+                        let got = self.check_expr(&arg.value);
+                        let expected = match &arg.name {
+                            Some(n) => fields.iter().find(|f| &f.name == n),
+                            None => fields.get(idx),
+                        };
+                        match expected {
+                            Some(f) if is_assignable(&f.ty, &got) => {}
+                            Some(f) => self.diags.push(Diagnostic::error(arg.value.line, arg.value.col, format!("field '{}' expects {}, got {}", f.name, f.ty.display_name(), got.display_name()))),
+                            None => self.diags.push(Diagnostic::error(arg.value.line, arg.value.col, format!("unknown field in group '{callee}'"))),
+                        }
+                    }
+                    return Type::Group(callee.clone());
+                }
+                let sig = self.fns.get(callee).map(|s| (s.params.clone(), s.return_type.clone()));
                 match sig {
                     Some((params, ret)) => {
                         if params.len() != args.len() {
-                            self.diags.push(Diagnostic::error(
-                                expr.line,
-                                expr.col,
-                                format!("function '{callee}' expects {} argument(s), got {}", params.len(), args.len()),
-                            ));
+                            self.diags.push(Diagnostic::error(expr.line, expr.col, format!("function '{callee}' expects {} argument(s), got {}", params.len(), args.len())));
                         }
                         for (arg, expected) in args.iter().zip(params.iter()) {
-                            let got = self.check_expr(arg);
-                            if !is_assignable(*expected, got) {
-                                self.diags.push(Diagnostic::error(
-                                    arg.line,
-                                    arg.col,
-                                    format!("argument mismatch: expected {}, got {}", expected.display_name(), got.display_name()),
-                                ));
+                            let got = self.check_expr(&arg.value);
+                            if !is_assignable(expected, &got) {
+                                self.diags.push(Diagnostic::error(arg.value.line, arg.value.col, format!("argument mismatch: expected {}, got {}", expected.display_name(), got.display_name())));
                             }
                         }
                         ret
                     }
                     None => {
-                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("unknown function '{callee}'")));
+                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("unknown function or group '{callee}'")));
                         Type::Int64
                     }
                 }
@@ -1144,55 +1411,95 @@ impl Checker {
 
     fn check_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
+            StmtKind::Group { .. } => {}
             StmtKind::Var { name, annotation, value } => {
                 let got = self.check_expr(value);
                 if let Some(target) = annotation {
-                    if !is_assignable(*target, got) {
-                        self.diags.push(Diagnostic::error(
-                            stmt.line,
-                            stmt.col,
-                            format!("cannot assign {} to '{name}' declared as {}", got.display_name(), target.display_name()),
-                        ));
+                    if !is_assignable(target, &got) {
+                        self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("cannot assign {} to '{name}' declared as {}", got.display_name(), target.display_name())));
                     }
-                    self.scopes.last_mut().unwrap().insert(name.clone(), *target);
+                    self.scopes.last_mut().unwrap().insert(name.clone(), target.clone());
                 } else if let Some(existing) = self.lookup(name) {
-                    if !is_assignable(existing, got) {
-                        self.diags.push(Diagnostic::error(
-                            stmt.line,
-                            stmt.col,
-                            format!("cannot reassign '{name}' ({}) with {}", existing.display_name(), got.display_name()),
-                        ));
+                    if !is_assignable(&existing, &got) {
+                        self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("cannot reassign '{name}' ({}) with {}", existing.display_name(), got.display_name())));
                     }
                 } else {
                     self.scopes.last_mut().unwrap().insert(name.clone(), got);
                 }
             }
+            StmtKind::Assign { target, op, value } => {
+                let rhs = self.check_expr(value);
+                let target_ty = match target {
+                    AssignTarget::Ident(name) => self.lookup(name).unwrap_or(Type::Int64),
+                    AssignTarget::Field { target, field } => {
+                        let ot = self.check_expr(target);
+                        if let Type::Group(gname) = ot {
+                            self.groups.get(&gname).and_then(|fs| fs.iter().find(|f| &f.name == field)).map(|f| f.ty.clone()).unwrap_or(Type::Int64)
+                        } else {
+                            self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("cannot assign field '{field}' on {}", ot.display_name())));
+                            Type::Int64
+                        }
+                    }
+                    AssignTarget::Index { target, index } => {
+                        let ot = self.check_expr(target);
+                        self.check_expr(index);
+                        match ot {
+                            Type::Mem => Type::Int64,
+                            Type::List(elem) => *elem,
+                            _ => Type::Int64,
+                        }
+                    }
+                };
+                if op != "=" && (!target_ty.is_numeric() || !rhs.is_numeric()) {
+                    self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("compound operator '{op}' requires numeric types")));
+                } else if !is_assignable(&target_ty, &rhs) {
+                    self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("cannot assign {} to {}", rhs.display_name(), target_ty.display_name())));
+                }
+            }
+            StmtKind::Memory { size, name, body } => {
+                let st = self.check_expr(size);
+                if !st.is_int() {
+                    self.diags.push(Diagnostic::error(size.line, size.col, "memory size must be an integer"));
+                }
+                let mut scope = HashMap::new();
+                scope.insert(name.clone(), Type::Mem);
+                self.scopes.push(scope);
+                for s in body { self.check_stmt(s); }
+                self.scopes.pop();
+            }
+            StmtKind::Repeat { variable, iterable, body } => {
+                let it = self.check_expr(iterable);
+                let elem = match it {
+                    Type::List(e) => *e,
+                    other => {
+                        self.diags.push(Diagnostic::error(iterable.line, iterable.col, format!("repeat requires a list, got {}", other.display_name())));
+                        Type::Int64
+                    }
+                };
+                let mut scope = HashMap::new();
+                scope.insert(variable.clone(), elem);
+                self.scopes.push(scope);
+                for s in body { self.check_stmt(s); }
+                self.scopes.pop();
+            }
             StmtKind::Say(e) | StmtKind::Expr(e) => { self.check_expr(e); }
             StmtKind::Return(opt) => match opt {
-                None if self.current_ret != Type::Void => {
-                    self.diags.push(Diagnostic::error(stmt.line, stmt.col, "missing return value"));
-                }
+                None if self.current_ret != Type::Void => self.diags.push(Diagnostic::error(stmt.line, stmt.col, "missing return value")),
                 Some(e) if self.in_fn => {
                     let got = self.check_expr(e);
-                    if !is_assignable(self.current_ret, got) {
-                        self.diags.push(Diagnostic::error(
-                            stmt.line,
-                            stmt.col,
-                            format!("return mismatch: expected {}, got {}", self.current_ret.display_name(), got.display_name()),
-                        ));
+                    if !is_assignable(&self.current_ret, &got) {
+                        self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("return mismatch: expected {}, got {}", self.current_ret.display_name(), got.display_name())));
                     }
                 }
                 _ => {}
             },
             StmtKind::Fn { params, return_type, body, .. } => {
-                let prev_ret = self.current_ret;
+                let prev_ret = self.current_ret.clone();
                 let prev_fn = self.in_fn;
-                self.current_ret = *return_type;
+                self.current_ret = return_type.clone();
                 self.in_fn = true;
                 let mut scope = HashMap::new();
-                for p in params {
-                    scope.insert(p.name.clone(), p.ty);
-                }
+                for p in params { scope.insert(p.name.clone(), p.ty.clone()); }
                 self.scopes.push(scope);
                 for s in body { self.check_stmt(s); }
                 self.scopes.pop();
@@ -1228,6 +1535,7 @@ impl Checker {
 pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
     let mut checker = Checker {
         fns: HashMap::new(),
+        groups: HashMap::new(),
         scopes: vec![HashMap::new()],
         current_ret: Type::Void,
         in_fn: false,
@@ -1235,18 +1543,16 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
     };
 
     for stmt in &program.statements {
-        if let StmtKind::Fn { name, params, return_type, .. } = &stmt.kind {
-            checker.fns.insert(
-                name.clone(),
-                FnSig { params: params.iter().map(|p| p.ty).collect(), return_type: *return_type },
-            );
+        match &stmt.kind {
+            StmtKind::Group { name, fields } => { checker.groups.insert(name.clone(), fields.clone()); }
+            StmtKind::Fn { name, params, return_type, .. } => {
+                checker.fns.insert(name.clone(), FnSig { params: params.iter().map(|p| p.ty.clone()).collect(), return_type: return_type.clone() });
+            }
+            _ => {}
         }
     }
 
-    for stmt in &program.statements {
-        checker.check_stmt(stmt);
-    }
-
+    for stmt in &program.statements { checker.check_stmt(stmt); }
     if checker.diags.is_empty() { Ok(()) } else { Err(checker.diags) }
 }
 `,
@@ -1254,10 +1560,10 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
   {
     path: 'src/codegen.rs',
     language: 'rust',
-    description: 'Direct modern LLVM IR (.ll) text emitter using opaque pointers (ptr)',
+    description: 'Modern opaque-pointer LLVM IR (.ll) emitter for lists, structs, scoped memory auto-free, and clang -O3',
     content: `use std::collections::HashMap;
 use std::fmt::Write;
-use crate::ast::{Expr, ExprKind, InterpPart, Program, Stmt, StmtKind, Type};
+use crate::ast::{AssignTarget, Expr, ExprKind, GroupField, InterpPart, Program, Stmt, StmtKind, Type};
 
 struct Slot {
     ptr: String,
@@ -1265,15 +1571,20 @@ struct Slot {
 }
 
 struct Emitter {
+    type_defs: Vec<String>,
     globals: Vec<String>,
     functions: Vec<String>,
     body: Vec<String>,
     scopes: Vec<HashMap<String, Slot>>,
+    mem_cleanup: Vec<String>,
+    groups: HashMap<String, Vec<GroupField>>,
     fn_sigs: HashMap<String, (Vec<Type>, Type)>,
     str_id: usize,
     reg_id: usize,
     lbl_id: usize,
     terminated: bool,
+    uses_list: bool,
+    uses_memory: bool,
 }
 
 fn escape_llvm(s: &str) -> (String, usize) {
@@ -1317,13 +1628,13 @@ impl Emitter {
     fn lookup(&self, name: &str) -> Option<(String, Type)> {
         for s in self.scopes.iter().rev() {
             if let Some(slot) = s.get(name) {
-                return Some((slot.ptr.clone(), slot.ty));
+                return Some((slot.ptr.clone(), slot.ty.clone()));
             }
         }
         None
     }
 
-    fn coerce(&mut self, reg: String, from: Type, to: Type) -> String {
+    fn coerce(&mut self, reg: String, from: &Type, to: &Type) -> String {
         if from == to { return reg; }
         let r = self.next_reg();
         let line = match (from, to) {
@@ -1338,6 +1649,114 @@ impl Emitter {
         r
     }
 
+    fn emit_list_add(&mut self, list_ptr: &str, elem_ty: &Type, val_reg: String, val_ty: &Type) {
+        self.uses_list = true;
+        let elem_llvm = elem_ty.llvm_name();
+        let elem_size = elem_ty.byte_size();
+        let cv = self.coerce(val_reg, val_ty, elem_ty);
+
+        let data_pp = self.next_reg();
+        let len_p = self.next_reg();
+        let cap_p = self.next_reg();
+        self.body.push(format!("  {data_pp} = getelementptr inbounds %IList, ptr {list_ptr}, i32 0, i32 0"));
+        self.body.push(format!("  {len_p} = getelementptr inbounds %IList, ptr {list_ptr}, i32 0, i32 1"));
+        self.body.push(format!("  {cap_p} = getelementptr inbounds %IList, ptr {list_ptr}, i32 0, i32 2"));
+
+        let len = self.next_reg();
+        let cap = self.next_reg();
+        let need_grow = self.next_reg();
+        self.body.push(format!("  {len} = load i64, ptr {len_p}"));
+        self.body.push(format!("  {cap} = load i64, ptr {cap_p}"));
+        self.body.push(format!("  {need_grow} = icmp sge i64 {len}, {cap}"));
+
+        let grow_lbl = self.next_lbl("list.grow");
+        let store_lbl = self.next_lbl("list.store");
+        self.body.push(format!("  br i1 {need_grow}, label %{grow_lbl}, label %{store_lbl}"));
+
+        self.body.push(format!("{grow_lbl}:"));
+        let is_zero = self.next_reg();
+        let doubled = self.next_reg();
+        let new_cap = self.next_reg();
+        let new_bytes = self.next_reg();
+        let old_data = self.next_reg();
+        let new_data = self.next_reg();
+        self.body.push(format!("  {is_zero} = icmp eq i64 {cap}, 0"));
+        self.body.push(format!("  {doubled} = mul i64 {cap}, 2"));
+        self.body.push(format!("  {new_cap} = select i1 {is_zero}, i64 4, i64 {doubled}"));
+        self.body.push(format!("  {new_bytes} = mul i64 {new_cap}, {elem_size}"));
+        self.body.push(format!("  {old_data} = load ptr, ptr {data_pp}"));
+        self.body.push(format!("  {new_data} = call ptr @realloc(ptr {old_data}, i64 {new_bytes})"));
+        self.body.push(format!("  store ptr {new_data}, ptr {data_pp}"));
+        self.body.push(format!("  store i64 {new_cap}, ptr {cap_p}"));
+        self.body.push(format!("  br label %{store_lbl}"));
+
+        self.body.push(format!("{store_lbl}:"));
+        let cur_data = self.next_reg();
+        let slot_ptr = self.next_reg();
+        let next_len = self.next_reg();
+        self.body.push(format!("  {cur_data} = load ptr, ptr {data_pp}"));
+        self.body.push(format!("  {slot_ptr} = getelementptr inbounds {elem_llvm}, ptr {cur_data}, i64 {len}"));
+        self.body.push(format!("  store {elem_llvm} {cv}, ptr {slot_ptr}"));
+        self.body.push(format!("  {next_len} = add i64 {len}, 1"));
+        self.body.push(format!("  store i64 {next_len}, ptr {len_p}"));
+    }
+
+    fn emit_expr_ptr(&mut self, expr: &Expr) -> Option<(String, Type, bool)> {
+        match &expr.kind {
+            ExprKind::Ident(name) => self.lookup(name).map(|(p, t)| (p, t, false)),
+            ExprKind::Field { target, field } => {
+                let (base_ptr, base_ty, _) = self.emit_expr_ptr(target)?;
+                if let Type::Group(gname) = base_ty {
+                    let fields = self.groups.get(&gname)?.clone();
+                    let (idx, f) = fields.iter().enumerate().find(|(_, f)| &f.name == field)?;
+                    let gep = self.next_reg();
+                    self.body.push(format!("  {gep} = getelementptr inbounds %{gname}, ptr {base_ptr}, i32 0, i32 {idx}"));
+                    return Some((gep, f.ty.clone(), false));
+                }
+                None
+            }
+            ExprKind::Index { target, index } => {
+                let (iv, it) = self.emit_expr(index);
+                let idx64 = self.coerce(iv, &it, &Type::Int64);
+                let (base_ptr, base_ty, _) = self.emit_expr_ptr(target)?;
+                match base_ty {
+                    Type::Mem => {
+                        let raw_ptr = self.next_reg();
+                        let gep = self.next_reg();
+                        self.body.push(format!("  {raw_ptr} = load ptr, ptr {base_ptr}"));
+                        self.body.push(format!("  {gep} = getelementptr inbounds i8, ptr {raw_ptr}, i64 {idx64}"));
+                        Some((gep, Type::Int64, true))
+                    }
+                    Type::List(elem) => {
+                        let list_ptr = self.next_reg();
+                        let data_pp = self.next_reg();
+                        let data = self.next_reg();
+                        let gep = self.next_reg();
+                        self.body.push(format!("  {list_ptr} = load ptr, ptr {base_ptr}"));
+                        self.body.push(format!("  {data_pp} = getelementptr inbounds %IList, ptr {list_ptr}, i32 0, i32 0"));
+                        self.body.push(format!("  {data} = load ptr, ptr {data_pp}"));
+                        self.body.push(format!("  {gep} = getelementptr inbounds {}, ptr {data}, i64 {idx64}", elem.llvm_name()));
+                        Some((gep, *elem, false))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn infer_list_elem(&self, items: &[Expr]) -> Type {
+        let Some(first) = items.first() else { return Type::Int64; };
+        match &first.kind {
+            ExprKind::Float(_) => Type::Float64,
+            ExprKind::Bool(_) => Type::Bool,
+            ExprKind::Str(_) | ExprKind::Interp(_) => Type::Str,
+            ExprKind::Ident(n) => self.lookup(n).map(|(_, t)| t).unwrap_or(Type::Int64),
+            ExprKind::Call { callee, .. } if self.groups.contains_key(callee) => Type::Group(callee.clone()),
+            _ => Type::Int64,
+        }
+    }
+
     fn emit_expr(&mut self, expr: &Expr) -> (String, Type) {
         match &expr.kind {
             ExprKind::Int(v) => (v.to_string(), Type::Int64),
@@ -1349,6 +1768,76 @@ impl Emitter {
             ExprKind::Bool(b) => (if *b { "1" } else { "0" }.to_string(), Type::Bool),
             ExprKind::Str(s) => (self.intern(s, ".str"), Type::Str),
             ExprKind::Interp(_) => (self.intern("<interp>", ".str"), Type::Str),
+            ExprKind::List(items) => {
+                self.uses_list = true;
+                let elem_ty = self.infer_list_elem(items);
+                let init_cap = items.len().max(4) as i64;
+                let elem_size = elem_ty.byte_size();
+                let header = self.next_reg();
+                let data = self.next_reg();
+                let f0 = self.next_reg();
+                let f1 = self.next_reg();
+                let f2 = self.next_reg();
+                self.body.push(format!("  {header} = call ptr @malloc(i64 24)"));
+                self.body.push(format!("  {data} = call ptr @malloc(i64 {})", init_cap * elem_size));
+                self.body.push(format!("  {f0} = getelementptr inbounds %IList, ptr {header}, i32 0, i32 0"));
+                self.body.push(format!("  store ptr {data}, ptr {f0}"));
+                self.body.push(format!("  {f1} = getelementptr inbounds %IList, ptr {header}, i32 0, i32 1"));
+                self.body.push(format!("  store i64 0, ptr {f1}"));
+                self.body.push(format!("  {f2} = getelementptr inbounds %IList, ptr {header}, i32 0, i32 2"));
+                self.body.push(format!("  store i64 {init_cap}, ptr {f2}"));
+                for item in items {
+                    let (vr, vt) = self.emit_expr(item);
+                    self.emit_list_add(&header, &elem_ty, vr, &vt);
+                }
+                (header, Type::List(Box::new(elem_ty)))
+            }
+            ExprKind::Index { .. } => {
+                let Some((ptr, ty, is_byte)) = self.emit_expr_ptr(expr) else {
+                    return ("0".to_string(), Type::Int64);
+                };
+                if is_byte {
+                    let raw = self.next_reg();
+                    let ext = self.next_reg();
+                    self.body.push(format!("  {raw} = load i8, ptr {ptr}"));
+                    self.body.push(format!("  {ext} = zext i8 {raw} to i64"));
+                    return (ext, Type::Int64);
+                }
+                let r = self.next_reg();
+                self.body.push(format!("  {r} = load {}, ptr {ptr}", ty.llvm_name()));
+                (r, ty)
+            }
+            ExprKind::Field { target, field } => {
+                if field == "len" {
+                    if let Some((bp, Type::List(_), _)) = self.emit_expr_ptr(target) {
+                        self.uses_list = true;
+                        let list_ptr = self.next_reg();
+                        let len_p = self.next_reg();
+                        let len = self.next_reg();
+                        self.body.push(format!("  {list_ptr} = load ptr, ptr {bp}"));
+                        self.body.push(format!("  {len_p} = getelementptr inbounds %IList, ptr {list_ptr}, i32 0, i32 1"));
+                        self.body.push(format!("  {len} = load i64, ptr {len_p}"));
+                        return (len, Type::Int64);
+                    }
+                }
+                let Some((ptr, ty, _)) = self.emit_expr_ptr(expr) else {
+                    return ("0".to_string(), Type::Int64);
+                };
+                let r = self.next_reg();
+                self.body.push(format!("  {r} = load {}, ptr {ptr}", ty.llvm_name()));
+                (r, ty)
+            }
+            ExprKind::Method { target, name, args } => {
+                if name == "add" && args.len() == 1 {
+                    if let Some((bp, Type::List(elem), _)) = self.emit_expr_ptr(target) {
+                        let list_ptr = self.next_reg();
+                        self.body.push(format!("  {list_ptr} = load ptr, ptr {bp}"));
+                        let (vr, vt) = self.emit_expr(&args[0]);
+                        self.emit_list_add(&list_ptr, &elem, vr, &vt);
+                    }
+                }
+                (String::new(), Type::Void)
+            }
             ExprKind::Ident(name) => {
                 let Some((ptr, ty)) = self.lookup(name) else {
                     return ("0".to_string(), Type::Int64);
@@ -1361,11 +1850,8 @@ impl Emitter {
                 let (v, ty) = self.emit_expr(operand);
                 let r = self.next_reg();
                 if op == "-" {
-                    if ty.is_float() {
-                        self.body.push(format!("  {r} = fneg {} {v}", ty.llvm_name()));
-                    } else {
-                        self.body.push(format!("  {r} = sub {} 0, {v}", ty.llvm_name()));
-                    }
+                    if ty.is_float() { self.body.push(format!("  {r} = fneg {} {v}", ty.llvm_name())); }
+                    else { self.body.push(format!("  {r} = sub {} 0, {v}", ty.llvm_name())); }
                     (r, ty)
                 } else {
                     self.body.push(format!("  {r} = xor i1 {v}, true"));
@@ -1380,20 +1866,14 @@ impl Emitter {
                     self.body.push(format!("  {r} = {op} i1 {lr}, {rr}"));
                     return (r, Type::Bool);
                 }
-                let ty = if lt == Type::Float64 || rt == Type::Float64 {
-                    Type::Float64
-                } else if lt == Type::Float32 || rt == Type::Float32 {
-                    Type::Float32
-                } else if lt == Type::Int32 && rt == Type::Int32 {
-                    Type::Int32
-                } else {
-                    Type::Int64
-                };
-                let lv = self.coerce(lr, lt, ty);
-                let rv = self.coerce(rr, rt, ty);
+                let ty = if lt == Type::Float64 || rt == Type::Float64 { Type::Float64 }
+                else if lt == Type::Float32 || rt == Type::Float32 { Type::Float32 }
+                else if lt == Type::Int32 && rt == Type::Int32 { Type::Int32 }
+                else { Type::Int64 };
+                let lv = self.coerce(lr, &lt, &ty);
+                let rv = self.coerce(rr, &rt, &ty);
                 let r = self.next_reg();
-                let is_cmp = matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=");
-                if is_cmp {
+                if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
                     let pred = match (ty.is_float(), op.as_str()) {
                         (true, "==") => "fcmp oeq", (true, "!=") => "fcmp one",
                         (true, "<") => "fcmp olt",  (true, "<=") => "fcmp ole",
@@ -1406,21 +1886,36 @@ impl Emitter {
                     return (r, Type::Bool);
                 }
                 let instr = match (ty.is_float(), op.as_str()) {
-                    (true, "+") => "fadd", (true, "-") => "fsub", (true, "*") => "fmul",
-                    (true, "/") => "fdiv", (true, "%") => "frem",
-                    (false, "+") => "add", (false, "-") => "sub", (false, "*") => "mul",
-                    (false, "/") => "sdiv", _ => "srem",
+                    (true, "+") => "fadd", (true, "-") => "fsub", (true, "*") => "fmul", (true, "/") => "fdiv", (true, "%") => "frem",
+                    (false, "+") => "add", (false, "-") => "sub", (false, "*") => "mul", (false, "/") => "sdiv", _ => "srem",
                 };
                 self.body.push(format!("  {r} = {instr} {} {lv}, {rv}", ty.llvm_name()));
                 (r, ty)
             }
             ExprKind::Call { callee, args } => {
+                if let Some(fields) = self.groups.get(callee).cloned() {
+                    let tmp = self.next_reg();
+                    self.body.push(format!("  {tmp} = alloca %{callee}"));
+                    for (idx, f) in fields.iter().enumerate() {
+                        let arg = args.iter().find(|a| a.name.as_deref() == Some(f.name.as_str())).or_else(|| args.get(idx));
+                        if let Some(a) = arg {
+                            let (vr, vt) = self.emit_expr(&a.value);
+                            let cv = self.coerce(vr, &vt, &f.ty);
+                            let gep = self.next_reg();
+                            self.body.push(format!("  {gep} = getelementptr inbounds %{callee}, ptr {tmp}, i32 0, i32 {idx}"));
+                            self.body.push(format!("  store {} {cv}, ptr {gep}", f.ty.llvm_name()));
+                        }
+                    }
+                    let loaded = self.next_reg();
+                    self.body.push(format!("  {loaded} = load %{callee}, ptr {tmp}"));
+                    return (loaded, Type::Group(callee.clone()));
+                }
                 let (params, ret) = self.fn_sigs.get(callee).cloned().unwrap_or((vec![], Type::Void));
                 let mut rendered = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
-                    let (v, ty) = self.emit_expr(arg);
-                    let target = params.get(i).copied().unwrap_or(ty);
-                    let coerced = self.coerce(v, ty, target);
+                    let (v, ty) = self.emit_expr(&arg.value);
+                    let target = params.get(i).cloned().unwrap_or_else(|| ty.clone());
+                    let coerced = self.coerce(v, &ty, &target);
                     rendered.push(format!("{} {coerced}", target.llvm_name()));
                 }
                 if ret == Type::Void {
@@ -1445,13 +1940,13 @@ impl Emitter {
                     InterpPart::Text(t) => fmt.push_str(&t.replace('%', "%%")),
                     InterpPart::Expr(e) => {
                         let (reg, ty) = self.emit_expr(e);
-                        self.push_printf_arg(&mut fmt, &mut args, reg, ty);
+                        self.push_printf_arg(&mut fmt, &mut args, reg, &ty);
                     }
                 }
             }
         } else {
             let (reg, ty) = self.emit_expr(expr);
-            self.push_printf_arg(&mut fmt, &mut args, reg, ty);
+            self.push_printf_arg(&mut fmt, &mut args, reg, &ty);
         }
 
         fmt.push('\\n');
@@ -1464,7 +1959,7 @@ impl Emitter {
         }
     }
 
-    fn push_printf_arg(&mut self, fmt: &mut String, args: &mut Vec<String>, reg: String, ty: Type) {
+    fn push_printf_arg(&mut self, fmt: &mut String, args: &mut Vec<String>, reg: String, ty: &Type) {
         match ty {
             Type::Str => { fmt.push_str("%s"); args.push(format!("ptr {reg}")); }
             Type::Int32 => { fmt.push_str("%d"); args.push(format!("i32 {reg}")); }
@@ -1484,31 +1979,169 @@ impl Emitter {
                 self.body.push(format!("  {sel} = select i1 {reg}, ptr {t_str}, ptr {f_str}"));
                 args.push(format!("ptr {sel}"));
             }
-            Type::Void => {}
+            _ => { fmt.push_str("%p"); args.push(format!("ptr {reg}")); }
+        }
+    }
+
+    fn emit_cleanup_memory(&mut self) {
+        let slots = self.mem_cleanup.clone();
+        for slot in slots.iter().rev() {
+            let p = self.next_reg();
+            self.body.push(format!("  {p} = load ptr, ptr {slot}"));
+            self.body.push(format!("  call void @free(ptr {p})"));
         }
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt) {
         if self.terminated { return; }
         match &stmt.kind {
+            StmtKind::Group { .. } | StmtKind::Fn { .. } => {}
             StmtKind::Var { name, annotation, value } => {
                 let (v, vt) = self.emit_expr(value);
                 if annotation.is_none() {
                     if let Some((ptr, existing_ty)) = self.lookup(name) {
-                        let cv = self.coerce(v, vt, existing_ty);
+                        let cv = self.coerce(v, &vt, &existing_ty);
                         self.body.push(format!("  store {} {cv}, ptr {ptr}", existing_ty.llvm_name()));
                         return;
                     }
                 }
-                let ty = annotation.unwrap_or(vt);
-                let cv = self.coerce(v, vt, ty);
+                let ty = annotation.clone().unwrap_or_else(|| vt.clone());
+                let cv = self.coerce(v, &vt, &ty);
                 let ptr = self.next_reg();
                 self.body.push(format!("  {ptr} = alloca {}", ty.llvm_name()));
                 self.body.push(format!("  store {} {cv}, ptr {ptr}", ty.llvm_name()));
                 self.scopes.last_mut().unwrap().insert(name.clone(), Slot { ptr, ty });
             }
+            StmtKind::Assign { target, op, value } => {
+                let (rv, rt) = self.emit_expr(value);
+                let ptr_info = match target {
+                    AssignTarget::Ident(n) => self.lookup(n).map(|(p, t)| (p, t, false)),
+                    AssignTarget::Field { target, field } => {
+                        let e = Expr { kind: ExprKind::Field { target: Box::new(target.clone()), field: field.clone() }, line: stmt.line, col: stmt.col };
+                        self.emit_expr_ptr(&e)
+                    }
+                    AssignTarget::Index { target, index } => {
+                        let e = Expr { kind: ExprKind::Index { target: Box::new(target.clone()), index: Box::new(index.clone()) }, line: stmt.line, col: stmt.col };
+                        self.emit_expr_ptr(&e)
+                    }
+                };
+                let Some((ptr, ty, is_byte)) = ptr_info else { return; };
+                if is_byte {
+                    let next_v = if op == "=" {
+                        self.coerce(rv, &rt, &Type::Int64)
+                    } else {
+                        let raw = self.next_reg();
+                        let cur = self.next_reg();
+                        let res = self.next_reg();
+                        let cr = self.coerce(rv, &rt, &Type::Int64);
+                        let instr = match op.as_str() { "+=" => "add", "-=" => "sub", "*=" => "mul", _ => "sdiv" };
+                        self.body.push(format!("  {raw} = load i8, ptr {ptr}"));
+                        self.body.push(format!("  {cur} = zext i8 {raw} to i64"));
+                        self.body.push(format!("  {res} = {instr} i64 {cur}, {cr}"));
+                        res
+                    };
+                    let b = self.next_reg();
+                    self.body.push(format!("  {b} = trunc i64 {next_v} to i8"));
+                    self.body.push(format!("  store i8 {b}, ptr {ptr}"));
+                    return;
+                }
+                let lt = ty.llvm_name();
+                if op == "=" {
+                    let cv = self.coerce(rv, &rt, &ty);
+                    self.body.push(format!("  store {lt} {cv}, ptr {ptr}"));
+                    return;
+                }
+                let cur = self.next_reg();
+                let res = self.next_reg();
+                let cr = self.coerce(rv, &rt, &ty);
+                let instr = match (ty.is_float(), op.as_str()) {
+                    (true, "+=") => "fadd", (true, "-=") => "fsub", (true, "*=") => "fmul", (true, _) => "fdiv",
+                    (false, "+=") => "add", (false, "-=") => "sub", (false, "*=") => "mul", (false, _) => "sdiv",
+                };
+                self.body.push(format!("  {cur} = load {lt}, ptr {ptr}"));
+                self.body.push(format!("  {res} = {instr} {lt} {cur}, {cr}"));
+                self.body.push(format!("  store {lt} {res}, ptr {ptr}"));
+            }
+            StmtKind::Memory { size, name, body } => {
+                self.uses_memory = true;
+                let (sv, st) = self.emit_expr(size);
+                let s64 = self.coerce(sv, &st, &Type::Int64);
+                let mem_ptr = self.next_reg();
+                let slot = self.next_reg();
+                self.body.push(format!("  {mem_ptr} = call ptr @calloc(i64 1, i64 {s64})"));
+                self.body.push(format!("  {slot} = alloca ptr"));
+                self.body.push(format!("  store ptr {mem_ptr}, ptr {slot}"));
+                let mut scope = HashMap::new();
+                scope.insert(name.clone(), Slot { ptr: slot.clone(), ty: Type::Mem });
+                self.scopes.push(scope);
+                self.mem_cleanup.push(slot.clone());
+                for s in body { self.emit_stmt(s); }
+                self.mem_cleanup.pop();
+                self.scopes.pop();
+                if !self.terminated {
+                    let fp = self.next_reg();
+                    self.body.push(format!("  {fp} = load ptr, ptr {slot}"));
+                    self.body.push(format!("  call void @free(ptr {fp})"));
+                }
+            }
+            StmtKind::Repeat { variable, iterable, body } => {
+                self.uses_list = true;
+                let (list_reg, list_ty) = self.emit_expr(iterable);
+                let elem_ty = match list_ty {
+                    Type::List(e) => *e,
+                    _ => Type::Int64,
+                };
+                let elem_llvm = elem_ty.llvm_name();
+                let idx_slot = self.next_reg();
+                self.body.push(format!("  {idx_slot} = alloca i64"));
+                self.body.push(format!("  store i64 0, ptr {idx_slot}"));
+                let cond_lbl = self.next_lbl("repeat.cond");
+                let body_lbl = self.next_lbl("repeat.body");
+                let step_lbl = self.next_lbl("repeat.step");
+                let end_lbl = self.next_lbl("repeat.end");
+                self.body.push(format!("  br label %{cond_lbl}"));
+                self.body.push(format!("{cond_lbl}:"));
+                let idx = self.next_reg();
+                let len_p = self.next_reg();
+                let len = self.next_reg();
+                let cmp = self.next_reg();
+                self.body.push(format!("  {idx} = load i64, ptr {idx_slot}"));
+                self.body.push(format!("  {len_p} = getelementptr inbounds %IList, ptr {list_reg}, i32 0, i32 1"));
+                self.body.push(format!("  {len} = load i64, ptr {len_p}"));
+                self.body.push(format!("  {cmp} = icmp slt i64 {idx}, {len}"));
+                self.body.push(format!("  br i1 {cmp}, label %{body_lbl}, label %{end_lbl}"));
+                self.body.push(format!("{body_lbl}:"));
+                self.terminated = false;
+                let data_pp = self.next_reg();
+                let data_p = self.next_reg();
+                let elem_p = self.next_reg();
+                let elem_v = self.next_reg();
+                let item_slot = self.next_reg();
+                self.body.push(format!("  {data_pp} = getelementptr inbounds %IList, ptr {list_reg}, i32 0, i32 0"));
+                self.body.push(format!("  {data_p} = load ptr, ptr {data_pp}"));
+                self.body.push(format!("  {elem_p} = getelementptr inbounds {elem_llvm}, ptr {data_p}, i64 {idx}"));
+                self.body.push(format!("  {elem_v} = load {elem_llvm}, ptr {elem_p}"));
+                self.body.push(format!("  {item_slot} = alloca {elem_llvm}"));
+                self.body.push(format!("  store {elem_llvm} {elem_v}, ptr {item_slot}"));
+                let mut scope = HashMap::new();
+                scope.insert(variable.clone(), Slot { ptr: item_slot, ty: elem_ty });
+                self.scopes.push(scope);
+                for s in body { self.emit_stmt(s); }
+                self.scopes.pop();
+                if !self.terminated { self.body.push(format!("  br label %{step_lbl}")); }
+                self.body.push(format!("{step_lbl}:"));
+                let c2 = self.next_reg();
+                let n2 = self.next_reg();
+                self.body.push(format!("  {c2} = load i64, ptr {idx_slot}"));
+                self.body.push(format!("  {n2} = add i64 {c2}, 1"));
+                self.body.push(format!("  store i64 {n2}, ptr {idx_slot}"));
+                self.body.push(format!("  br label %{cond_lbl}"));
+                self.body.push(format!("{end_lbl}:"));
+                self.terminated = false;
+            }
             StmtKind::Say(e) => self.emit_say(e),
             StmtKind::Return(opt) => {
+                self.emit_cleanup_memory();
                 match opt {
                     Some(e) => {
                         let (v, ty) = self.emit_expr(e);
@@ -1525,11 +2158,7 @@ impl Emitter {
                 for (i, (cond, b)) in branches.iter().enumerate() {
                     let (cr, _) = self.emit_expr(cond);
                     let then_lbl = self.next_lbl("if.then");
-                    let next_lbl = if i + 1 == branches.len() && else_body.is_empty() {
-                        end_lbl.clone()
-                    } else {
-                        self.next_lbl("if.next")
-                    };
+                    let next_lbl = if i + 1 == branches.len() && else_body.is_empty() { end_lbl.clone() } else { self.next_lbl("if.next") };
                     self.body.push(format!("  br i1 {cr}, label %{then_lbl}, label %{next_lbl}"));
                     self.body.push(format!("{then_lbl}:"));
                     self.terminated = false;
@@ -1566,8 +2195,8 @@ impl Emitter {
             StmtKind::For { variable, start, end, inclusive, body } => {
                 let (sv, st) = self.emit_expr(start);
                 let (ev, et) = self.emit_expr(end);
-                let sc = self.coerce(sv, st, Type::Int64);
-                let ec = self.coerce(ev, et, Type::Int64);
+                let sc = self.coerce(sv, &st, &Type::Int64);
+                let ec = self.coerce(ev, &et, &Type::Int64);
                 let ptr = self.next_reg();
                 self.body.push(format!("  {ptr} = alloca i64"));
                 self.body.push(format!("  store i64 {sc}, ptr {ptr}"));
@@ -1602,27 +2231,39 @@ impl Emitter {
                 self.terminated = false;
             }
             StmtKind::Expr(e) => { self.emit_expr(e); }
-            StmtKind::Fn { .. } => {}
         }
     }
 }
 
 pub fn emit_llvm_ir(program: &Program) -> String {
     let mut em = Emitter {
+        type_defs: Vec::new(),
         globals: Vec::new(),
         functions: Vec::new(),
         body: Vec::new(),
         scopes: Vec::new(),
+        mem_cleanup: Vec::new(),
+        groups: HashMap::new(),
         fn_sigs: HashMap::new(),
         str_id: 0,
         reg_id: 0,
         lbl_id: 0,
         terminated: false,
+        uses_list: false,
+        uses_memory: false,
     };
 
     for stmt in &program.statements {
-        if let StmtKind::Fn { name, params, return_type, .. } = &stmt.kind {
-            em.fn_sigs.insert(name.clone(), (params.iter().map(|p| p.ty).collect(), *return_type));
+        match &stmt.kind {
+            StmtKind::Group { name, fields } => {
+                em.groups.insert(name.clone(), fields.clone());
+                let field_types = fields.iter().map(|f| f.ty.llvm_name()).collect::<Vec<_>>().join(", ");
+                em.type_defs.push(format!("%{name} = type {{ {field_types} }}"));
+            }
+            StmtKind::Fn { name, params, return_type, .. } => {
+                em.fn_sigs.insert(name.clone(), (params.iter().map(|p| p.ty.clone()).collect(), return_type.clone()));
+            }
+            _ => {}
         }
     }
 
@@ -1633,19 +2274,20 @@ pub fn emit_llvm_ir(program: &Program) -> String {
             em.lbl_id = 0;
             em.terminated = false;
             em.scopes = vec![HashMap::new()];
+            em.mem_cleanup.clear();
             let sig = params.iter().map(|p| format!("{} %{}.arg", p.ty.llvm_name(), p.name)).collect::<Vec<_>>().join(", ");
             for p in params {
                 let slot = em.next_reg();
                 em.body.push(format!("  {slot} = alloca {}", p.ty.llvm_name()));
                 em.body.push(format!("  store {} %{}.arg, ptr {slot}", p.ty.llvm_name(), p.name));
-                em.scopes[0].insert(p.name.clone(), Slot { ptr: slot, ty: p.ty });
+                em.scopes[0].insert(p.name.clone(), Slot { ptr: slot, ty: p.ty.clone() });
             }
             for s in body { em.emit_stmt(s); }
             if !em.terminated {
                 em.body.push(match return_type {
                     Type::Void => "  ret void".to_string(),
                     Type::Float32 | Type::Float64 => format!("  ret {} 0.0", return_type.llvm_name()),
-                    Type::Str => "  ret ptr null".to_string(),
+                    Type::Str | Type::Mem | Type::List(_) => "  ret ptr null".to_string(),
                     _ => format!("  ret {} 0", return_type.llvm_name()),
                 });
             }
@@ -1658,8 +2300,9 @@ pub fn emit_llvm_ir(program: &Program) -> String {
     em.lbl_id = 0;
     em.terminated = false;
     em.scopes = vec![HashMap::new()];
+    em.mem_cleanup.clear();
     for stmt in &program.statements {
-        if !matches!(stmt.kind, StmtKind::Fn { .. }) {
+        if !matches!(stmt.kind, StmtKind::Fn { .. } | StmtKind::Group { .. }) {
             em.emit_stmt(stmt);
         }
     }
@@ -1667,10 +2310,23 @@ pub fn emit_llvm_ir(program: &Program) -> String {
 
     let mut out = String::new();
     let _ = writeln!(out, "; ModuleID = \\"i_lang_module\\"");
-    let _ = writeln!(out, "; Generated by I v0.1 compiler (opaque pointers enabled)");
+    let _ = writeln!(out, "; Generated by I v0.2 compiler (opaque pointers enabled)");
     let _ = writeln!(out, "; Compile with: clang -O3 output.ll -o program");
     let _ = writeln!(out);
     let _ = writeln!(out, "declare i32 @printf(ptr nocapture readonly, ...)");
+    if em.uses_list {
+        let _ = writeln!(out, "declare ptr @malloc(i64)");
+        let _ = writeln!(out, "declare ptr @realloc(ptr, i64)");
+    }
+    if em.uses_memory {
+        let _ = writeln!(out, "declare ptr @calloc(i64, i64)");
+        let _ = writeln!(out, "declare void @free(ptr)");
+    }
+    let _ = writeln!(out);
+    if em.uses_list {
+        let _ = writeln!(out, "%IList = type {{ ptr, i64, i64 }}");
+    }
+    for td in em.type_defs { let _ = writeln!(out, "{td}"); }
     let _ = writeln!(out);
     for g in em.globals { let _ = writeln!(out, "{g}"); }
     let _ = writeln!(out);
@@ -1683,7 +2339,7 @@ pub fn emit_llvm_ir(program: &Program) -> String {
   {
     path: 'src/driver.rs',
     language: 'rust',
-    description: 'Safe clang -O3 invocation and diagnostic printer with line highlights',
+    description: 'Safe clang -O3 invocation and diagnostic printer with source highlights',
     content: `use std::path::Path;
 use std::process::Command;
 use crate::ast::Diagnostic;
@@ -1722,8 +2378,8 @@ pub fn report_diagnostics(path: &Path, source: &str, diags: &[Diagnostic]) {
   {
     path: 'examples/hello.i',
     language: 'i',
-    description: 'Hello World example demonstrating interpolation, types, and functions',
-    content: `# Welcome to I v0.1
+    description: 'Milestone 1 greeting example demonstrating interpolation, types, and functions',
+    content: `# Welcome to I v0.2
 name = "Alex"
 score: int32 = 42
 
@@ -1734,32 +2390,49 @@ greet(name, score)
 `,
   },
   {
-    path: 'examples/math.i',
+    path: 'examples/speed.i',
     language: 'i',
-    description: 'Typed numeric arithmetic example',
-    content: `total: int64 = 0
-rate: float64 = 1.5
+    description: 'Tight loop benchmark compiled natively by clang -O3',
+    content: `# Fast integer sum benchmark
+total: int64 = 0
 
-define compute_pay(hours: int64, hourly: float64) -> float64:
-    return hours * hourly
+for i in 1..=10000:
+    total += i
 
-pay = compute_pay(40, rate * 30.0)
-total = 1000
-say "Pay: {pay}, Total: {total}"
+say "Sum 1..=10000 = {total}"
 `,
   },
   {
-    path: 'examples/fib.i',
+    path: 'examples/milestone2.i',
     language: 'i',
-    description: 'Recursive Fibonacci sequence compiled to native SSA calls',
-    content: `define fib(n: int64) -> int64:
-    if n <= 1:
-        return n
-    return fib(n - 1) + fib(n - 2)
+    description: 'End-to-end test covering lists, data groups, and scoped auto-freed memory blocks',
+    content: `# Milestone 2: lists, data groups, and scoped memory blocks
 
-for i in 0..=10:
-    val = fib(i)
-    say "fib({i}) = {val}"
+# 1. Dynamic Lists
+nums = [10, 20, 30]
+nums.add(40)
+say nums[0]
+say nums.len
+
+repeat item in nums:
+    say item
+
+# 2. Custom Data Groups (Structs)
+group Player:
+    name: str
+    hp: int32
+    speed: float64
+
+hero = Player(name: "Alex", hp: 100, speed: 5.5)
+hero.hp -= 10
+say "{hero.name} has {hero.hp} HP"
+
+# 3. Scoped Low-Level Memory (auto-freed at end of block)
+memory 1024 bytes as box:
+    box[0] = 255
+    box[1] = 42
+    say box[0]
+    say box[1]
 `,
   },
 ];

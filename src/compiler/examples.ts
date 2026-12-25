@@ -8,11 +8,45 @@ export interface ExampleProgram {
 
 export const EXAMPLE_PROGRAMS: ExampleProgram[] = [
   {
+    id: 'milestone2',
+    title: 'Milestone 2 Showcase',
+    filename: 'milestone2.i',
+    summary: 'Lists, custom data groups, and auto-cleaned scoped memory blocks',
+    code: `# Milestone 2: lists, data groups, and scoped memory blocks
+
+# 1. Dynamic Lists
+nums = [10, 20, 30]
+nums.add(40)
+say nums[0]
+say nums.len
+
+repeat item in nums:
+    say item
+
+# 2. Custom Data Groups (Structs)
+group Player:
+    name: str
+    hp: int32
+    speed: float64
+
+hero = Player(name: "Alex", hp: 100, speed: 5.5)
+hero.hp -= 10
+say "{hero.name} has {hero.hp} HP"
+
+# 3. Scoped Low-Level Memory (auto-freed at end of block)
+memory 1024 bytes as box:
+    box[0] = 255
+    box[1] = 42
+    say box[0]
+    say box[1]
+`,
+  },
+  {
     id: 'hello',
     title: 'Hello World',
     filename: 'hello.i',
     summary: 'Variables, string interpolation, comments, and functions',
-    code: `# Welcome to I v0.1 — clean syntax, LLVM native speed
+    code: `# Welcome to I v0.2 — clean syntax, LLVM native speed
 name = "Alex"
 score: int32 = 42
 pi = 3.14159
@@ -22,6 +56,20 @@ define greet(person: str, pts: int32):
 
 greet(name, score)
 say "Approximation of pi is {pi}"
+`,
+  },
+  {
+    id: 'speed',
+    title: 'Speed Benchmark',
+    filename: 'speed.i',
+    summary: 'Tight integer loop lowered to fast SSA instructions',
+    code: `# Fast loop benchmark compiled with clang -O3
+total: int64 = 0
+
+for i in 1..=10000:
+    total += i
+
+say "Sum 1..=10000 = {total}"
 `,
   },
   {
@@ -81,23 +129,6 @@ elif fahrenheit >= 65.0:
     say "Weather: Pleasant"
 else:
     say "Weather: Cool"
-`,
-  },
-  {
-    id: 'loop',
-    title: 'Counter Loop',
-    filename: 'counter.i',
-    summary: 'While loop, modulo checks, and variable reassignment',
-    code: `# Sum even numbers from 1 to 20
-n: int64 = 1
-sum: int64 = 0
-
-while n <= 20:
-    if n % 2 == 0:
-        sum = sum + n
-    n = n + 1
-
-say "Sum of even numbers (1..=20): {sum}"
 `,
   },
 ];
@@ -167,14 +198,41 @@ announce("Result is {result}")`,
     notes: ['Functions without -> default to void.', 'Both return and give are accepted keywords.', 'Forward and recursive calls are supported.'],
   },
   {
-    id: 'control',
-    title: '5. Control Flow',
-    description: 'Clean Python-inspired branches and loops with explicit range operators .. and ..=.',
-    snippet: `for i in 1..=5:
-    if i % 2 == 0:
-        say "{i} is even"
-    else:
-        say "{i} is odd"`,
-    notes: ['0..5 iterates 0, 1, 2, 3, 4 (half-open).', '0..=5 iterates 0 through 5 (inclusive).', 'Supports if, elif / else if, else, and while.'],
+    id: 'lists',
+    title: '5. Lists (Dynamic Arrays)',
+    description: 'Fast growable arrays backed by a contiguous { ptr, len, cap } buffer in LLVM IR with automatic doubling via @realloc.',
+    snippet: `nums = [10, 20, 30]
+nums.add(40)
+say nums[0]
+say nums.len
+
+repeat item in nums:
+    say item`,
+    notes: ['Supports indexing nums[i], .len property, .add(val) push, and repeat item in list iteration.'],
+  },
+  {
+    id: 'groups',
+    title: '6. Custom Data Groups (Structs)',
+    description: 'Define lightweight value structs with typed fields and construct them using named or positional arguments.',
+    snippet: `group Player:
+    name: str
+    hp: int32
+    speed: float64
+
+hero = Player(name: "Alex", hp: 100, speed: 5.5)
+hero.hp -= 10
+say "{hero.name} has {hero.hp} HP"`,
+    notes: ['Lowers to LLVM aggregate type %Player = type { ptr, i32, double } with zero boxing overhead.', 'Supports +=, -=, *=, and /= compound updates on fields and variables.'],
+  },
+  {
+    id: 'memory',
+    title: '7. Scoped Low-Level Memory Blocks',
+    description: 'Allocate raw zero-initialized bytes for high-speed scratch work with guaranteed automatic cleanup when the block ends.',
+    snippet: `memory 1024 bytes as box:
+    box[0] = 255
+    box[1] = 42
+    say box[0]
+    say box[1]`,
+    notes: ['Emits @calloc(1, size) on entry and @free(ptr) automatically on scope exit or early return.', 'Byte reads zero-extend (zext i8 to i64) so 255 stays unsigned 255.'],
   },
 ];

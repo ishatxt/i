@@ -43,7 +43,27 @@ test('detects type mismatches and undefined variables cleanly', () => {
   assert.match(res.diagnostics[1].message, /Undefined variable "missing_var"/);
 });
 
-test('evaluates all bundled Milestone 1 example programs cleanly', () => {
+test('compiles and runs Milestone 2 lists, groups, and memory blocks', () => {
+  const m2 = EXAMPLE_PROGRAMS.find((e) => e.id === 'milestone2');
+  assert.ok(m2);
+  const { compile: c, run } = compileAndRun(m2.code);
+  assert.equal(c.ok, true, JSON.stringify(c.diagnostics));
+  assert.equal(run.exitCode, 0, run.error);
+  assert.deepEqual(run.output, ['10', '4', '10', '20', '30', '40', 'Alex has 90 HP', '255', '42']);
+
+  // Validate LLVM IR invariants for clang -O3
+  assert.ok(!c.llvmIr.includes('i8*'), 'must never emit legacy i8* pointers');
+  assert.match(c.llvmIr, /%IList = type \{ ptr, i64, i64 \}/);
+  assert.match(c.llvmIr, /%Player = type \{ ptr, i32, double \}/);
+  assert.match(c.llvmIr, /declare ptr @malloc\(i64\)/);
+  assert.match(c.llvmIr, /declare ptr @realloc\(ptr, i64\)/);
+  assert.match(c.llvmIr, /declare ptr @calloc\(i64, i64\)/);
+  assert.match(c.llvmIr, /declare void @free\(ptr\)/);
+  assert.match(c.llvmIr, /zext i8 %t\d+ to i64/);
+  assert.match(c.llvmIr, /call void @free\(ptr %t\d+\)/);
+});
+
+test('evaluates all bundled Milestone 1 and 2 example programs cleanly', () => {
   for (const ex of EXAMPLE_PROGRAMS) {
     const { compile: c, run } = compileAndRun(ex.code);
     assert.equal(c.ok, true, `${ex.id} failed compile: ${JSON.stringify(c.diagnostics)}`);
@@ -52,12 +72,14 @@ test('evaluates all bundled Milestone 1 example programs cleanly', () => {
   }
 });
 
-test('executes recursive Fibonacci and for ranges accurately', () => {
+test('executes recursive Fibonacci and speed benchmark accurately', () => {
   const fib = EXAMPLE_PROGRAMS.find((e) => e.id === 'fib');
   assert.ok(fib);
-  const { run } = compileAndRun(fib.code);
-  assert.equal(run.exitCode, 0);
-  assert.equal(run.output[0], 'fib(0) = 0');
-  assert.equal(run.output[1], 'fib(1) = 1');
-  assert.equal(run.output[10], 'fib(10) = 55');
+  const fibRun = compileAndRun(fib.code).run;
+  assert.equal(fibRun.output[10], 'fib(10) = 55');
+
+  const speed = EXAMPLE_PROGRAMS.find((e) => e.id === 'speed');
+  assert.ok(speed);
+  const speedRun = compileAndRun(speed.code).run;
+  assert.equal(speedRun.output[0], 'Sum 1..=10000 = 50005000');
 });

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import type { Expr, Program, Stmt } from '../compiler';
+import { formatType, type Expr, type Program, type Stmt } from '../compiler';
 
 interface NodeProps {
   label: string;
@@ -36,48 +36,80 @@ function TreeNode({ label, meta, children, defaultOpen = true }: NodeProps) {
   );
 }
 
+function fmtT(t: Expr['inferredType']): string {
+  return t ? formatType(t) : '?';
+}
+
 function ExprNode({ expr }: { expr: Expr }) {
   switch (expr.kind) {
     case 'int':
-      return <TreeNode label="Int" meta={`${expr.value} · ${expr.inferredType ?? 'int64'}`} />;
+      return <TreeNode label="Int" meta={`${expr.value} · ${fmtT(expr.inferredType)}`} />;
     case 'float':
-      return <TreeNode label="Float" meta={`${expr.value} · ${expr.inferredType ?? 'float64'}`} />;
+      return <TreeNode label="Float" meta={`${expr.value} · ${fmtT(expr.inferredType)}`} />;
     case 'bool':
       return <TreeNode label="Bool" meta={`${expr.value} · bool`} />;
     case 'string':
       return <TreeNode label="String" meta={`"${expr.value}" · str`} />;
     case 'ident':
-      return <TreeNode label="Ident" meta={`${expr.name} · ${expr.inferredType ?? '?'}`} />;
+      return <TreeNode label="Ident" meta={`${expr.name} · ${fmtT(expr.inferredType)}`} />;
+    case 'list':
+      return (
+        <TreeNode label="List" meta={`${expr.items.length} item(s) · ${fmtT(expr.inferredType)}`}>
+          {expr.items.map((item, idx) => (
+            <ExprNode key={idx} expr={item} />
+          ))}
+        </TreeNode>
+      );
+    case 'index':
+      return (
+        <TreeNode label="Index" meta={fmtT(expr.inferredType)}>
+          <ExprNode expr={expr.target} />
+          <ExprNode expr={expr.index} />
+        </TreeNode>
+      );
+    case 'field':
+      return (
+        <TreeNode label="Field" meta={`.${expr.field} · ${fmtT(expr.inferredType)}`}>
+          <ExprNode expr={expr.target} />
+        </TreeNode>
+      );
+    case 'method':
+      return (
+        <TreeNode label="MethodCall" meta={`.${expr.name}(${expr.args.length}) · ${fmtT(expr.inferredType)}`}>
+          <ExprNode expr={expr.target} />
+          {expr.args.map((a, idx) => (
+            <ExprNode key={idx} expr={a} />
+          ))}
+        </TreeNode>
+      );
     case 'interp':
       return (
         <TreeNode label="InterpString" meta="str">
           {expr.parts.map((p, idx) =>
-            p.kind === 'text' ? (
-              <TreeNode key={idx} label="Text" meta={`"${p.value}"`} />
-            ) : (
-              <ExprNode key={idx} expr={p.expr} />
-            ),
+            p.kind === 'text' ? <TreeNode key={idx} label="Text" meta={`"${p.value}"`} /> : <ExprNode key={idx} expr={p.expr} />,
           )}
         </TreeNode>
       );
     case 'unary':
       return (
-        <TreeNode label="Unary" meta={`${expr.op} · ${expr.inferredType ?? '?'}`}>
+        <TreeNode label="Unary" meta={`${expr.op} · ${fmtT(expr.inferredType)}`}>
           <ExprNode expr={expr.operand} />
         </TreeNode>
       );
     case 'binary':
       return (
-        <TreeNode label="Binary" meta={`${expr.op} · ${expr.inferredType ?? '?'}`}>
+        <TreeNode label="Binary" meta={`${expr.op} · ${fmtT(expr.inferredType)}`}>
           <ExprNode expr={expr.left} />
           <ExprNode expr={expr.right} />
         </TreeNode>
       );
     case 'call':
       return (
-        <TreeNode label="Call" meta={`${expr.callee}(${expr.args.length}) · ${expr.inferredType ?? '?'}`}>
+        <TreeNode label="Call" meta={`${expr.callee}(${expr.args.length}) · ${fmtT(expr.inferredType)}`}>
           {expr.args.map((a, idx) => (
-            <ExprNode key={idx} expr={a} />
+            <TreeNode key={idx} label={a.name ? `Arg(${a.name})` : `Arg[${idx}]`}>
+              <ExprNode expr={a.value} />
+            </TreeNode>
           ))}
         </TreeNode>
       );
@@ -90,9 +122,41 @@ function StmtNode({ stmt }: { stmt: Stmt }) {
       return (
         <TreeNode
           label={stmt.isReassign ? 'Assign' : 'VarDecl'}
-          meta={`${stmt.name}${stmt.annotation ? `: ${stmt.annotation}` : ''} · line ${stmt.line}`}
+          meta={`${stmt.name}${stmt.annotation ? `: ${formatType(stmt.annotation)}` : ''} · line ${stmt.line}`}
         >
           <ExprNode expr={stmt.value} />
+        </TreeNode>
+      );
+    case 'assign':
+      return (
+        <TreeNode label="AssignOp" meta={`${stmt.op} · line ${stmt.line}`}>
+          <ExprNode expr={stmt.value} />
+        </TreeNode>
+      );
+    case 'group':
+      return (
+        <TreeNode label="Group" meta={`${stmt.name} (${stmt.fields.length} fields)`}>
+          {stmt.fields.map((f) => (
+            <TreeNode key={f.name} label="FieldDef" meta={`${f.name}: ${formatType(f.type)}`} />
+          ))}
+        </TreeNode>
+      );
+    case 'memory':
+      return (
+        <TreeNode label="MemoryScope" meta={`as ${stmt.name} (auto-free) · line ${stmt.line}`}>
+          <ExprNode expr={stmt.size} />
+          {stmt.body.map((s, idx) => (
+            <StmtNode key={idx} stmt={s} />
+          ))}
+        </TreeNode>
+      );
+    case 'repeat':
+      return (
+        <TreeNode label="Repeat" meta={`${stmt.variable} in list · line ${stmt.line}`}>
+          <ExprNode expr={stmt.iterable} />
+          {stmt.body.map((s, idx) => (
+            <StmtNode key={idx} stmt={s} />
+          ))}
         </TreeNode>
       );
     case 'say':
@@ -111,7 +175,7 @@ function StmtNode({ stmt }: { stmt: Stmt }) {
       return (
         <TreeNode
           label="Function"
-          meta={`${stmt.name}(${stmt.params.map((p) => `${p.name}: ${p.type}`).join(', ')}) -> ${stmt.returnType}`}
+          meta={`${stmt.name}(${stmt.params.map((p) => `${p.name}: ${formatType(p.type)}`).join(', ')}) -> ${formatType(stmt.returnType)}`}
         >
           {stmt.body.map((s, idx) => (
             <StmtNode key={idx} stmt={s} />

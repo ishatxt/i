@@ -40,7 +40,7 @@ function downloadText(content: string, filename: string) {
 export default function App() {
   const [view, setView] = useState<ViewId>('playground');
   const [activeTab, setActiveTab] = useState<OutputTab>('output');
-  const [selectedExample, setSelectedExample] = useState<string>('hello');
+  const [selectedExample, setSelectedExample] = useState<string>('milestone2');
   const [copiedIr, setCopiedIr] = useState(false);
   const [pendingAssistantPrompt, setPendingAssistantPrompt] = useState<string | null>(null);
 

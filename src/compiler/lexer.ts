@@ -11,7 +11,12 @@ const KEYWORDS: Record<string, TokenKind> = {
   elif: 'ELIF',
   while: 'WHILE',
   for: 'FOR',
+  repeat: 'REPEAT',
   in: 'IN',
+  group: 'GROUP',
+  memory: 'MEMORY',
+  bytes: 'BYTES',
+  as: 'AS',
   and: 'AND',
   or: 'OR',
   not: 'NOT',
@@ -93,13 +98,12 @@ export function tokenize(source: string): { tokens: Token[]; diagnostics: Diagno
   const diagnostics: Diagnostic[] = [];
   const lines = source.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   const indentStack: number[] = [0];
-  let parenDepth = 0;
+  let delimDepth = 0;
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const lineNum = lineIdx + 1;
     const lineText = lines[lineIdx];
 
-    // Check blank or comment-only lines
     let firstNonSpace = 0;
     let indentWidth = 0;
     let mixedTabs = false;
@@ -129,7 +133,7 @@ export function tokenize(source: string): { tokens: Token[]; diagnostics: Diagno
       });
     }
 
-    if (parenDepth === 0) {
+    if (delimDepth === 0) {
       const currentIndent = indentStack[indentStack.length - 1];
       if (indentWidth > currentIndent) {
         indentStack.push(indentWidth);
@@ -233,10 +237,9 @@ export function tokenize(source: string): { tokens: Token[]; diagnostics: Diagno
             segments: parsed.segments,
           });
         } else {
-          const textVal = parsed.segments.map((s) => s.value).join('');
           tokens.push({
             kind: 'STRING',
-            lexeme: textVal,
+            lexeme: parsed.segments.map((s) => s.value).join(''),
             line: lineNum,
             col,
           });
@@ -257,40 +260,28 @@ export function tokenize(source: string): { tokens: Token[]; diagnostics: Diagno
       }
 
       // Multi-char operators
-      const two = lineText.slice(i, i + 2);
       const three = lineText.slice(i, i + 3);
       if (three === '..=') {
         tokens.push({ kind: 'DOTDOTEQ', lexeme: '..=', line: lineNum, col });
         i += 3;
         continue;
       }
-      if (two === '..') {
-        tokens.push({ kind: 'DOTDOT', lexeme: '..', line: lineNum, col });
-        i += 2;
-        continue;
-      }
-      if (two === '->') {
-        tokens.push({ kind: 'ARROW', lexeme: '->', line: lineNum, col });
-        i += 2;
-        continue;
-      }
-      if (two === '==') {
-        tokens.push({ kind: 'EQEQ', lexeme: '==', line: lineNum, col });
-        i += 2;
-        continue;
-      }
-      if (two === '!=') {
-        tokens.push({ kind: 'NEQ', lexeme: '!=', line: lineNum, col });
-        i += 2;
-        continue;
-      }
-      if (two === '<=') {
-        tokens.push({ kind: 'LTE', lexeme: '<=', line: lineNum, col });
-        i += 2;
-        continue;
-      }
-      if (two === '>=') {
-        tokens.push({ kind: 'GTE', lexeme: '>=', line: lineNum, col });
+
+      const two = lineText.slice(i, i + 2);
+      const twoMap: Record<string, TokenKind> = {
+        '..': 'DOTDOT',
+        '->': 'ARROW',
+        '==': 'EQEQ',
+        '!=': 'NEQ',
+        '<=': 'LTE',
+        '>=': 'GTE',
+        '+=': 'PLUSEQ',
+        '-=': 'MINUSEQ',
+        '*=': 'STAREQ',
+        '/=': 'SLASHEQ',
+      };
+      if (twoMap[two]) {
+        tokens.push({ kind: twoMap[two], lexeme: two, line: lineNum, col });
         i += 2;
         continue;
       }
@@ -307,14 +298,17 @@ export function tokenize(source: string): { tokens: Token[]; diagnostics: Diagno
         '>': 'GT',
         ':': 'COLON',
         ',': 'COMMA',
+        '.': 'DOT',
         '(': 'LPAREN',
         ')': 'RPAREN',
+        '[': 'LBRACKET',
+        ']': 'RBRACKET',
       };
 
       const singleKind = singles[ch];
       if (singleKind) {
-        if (singleKind === 'LPAREN') parenDepth += 1;
-        if (singleKind === 'RPAREN' && parenDepth > 0) parenDepth -= 1;
+        if (singleKind === 'LPAREN' || singleKind === 'LBRACKET') delimDepth += 1;
+        if ((singleKind === 'RPAREN' || singleKind === 'RBRACKET') && delimDepth > 0) delimDepth -= 1;
         tokens.push({ kind: singleKind, lexeme: ch, line: lineNum, col });
         i += 1;
         continue;
@@ -331,7 +325,7 @@ export function tokenize(source: string): { tokens: Token[]; diagnostics: Diagno
       i += 1;
     }
 
-    if (parenDepth === 0) {
+    if (delimDepth === 0) {
       tokens.push({ kind: 'NEWLINE', lexeme: '\\n', line: lineNum, col: lineText.length + 1 });
     }
   }

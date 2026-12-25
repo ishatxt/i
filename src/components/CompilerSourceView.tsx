@@ -17,7 +17,7 @@ function triggerDownload(content: BlobPart, filename: string, mime: string) {
 }
 
 export function CompilerSourceView() {
-  const [selectedPath, setSelectedPath] = useState<string>('src/codegen.rs');
+  const [selectedPath, setSelectedPath] = useState<string>('.github/workflows/test.yml');
   const [copied, setCopied] = useState(false);
 
   const activeFile = RUST_PROJECT_FILES.find((f) => f.path === selectedPath) ?? RUST_PROJECT_FILES[0];
@@ -40,7 +40,7 @@ export function CompilerSourceView() {
       })),
     );
     const buffer = archive.buffer.slice(archive.byteOffset, archive.byteOffset + archive.byteLength) as ArrayBuffer;
-    triggerDownload(buffer, 'i-lang-v0.1.zip', 'application/zip');
+    triggerDownload(buffer, 'i-lang-v0.2.zip', 'application/zip');
   };
 
   const handleDownloadFile = () => {
@@ -53,10 +53,10 @@ export function CompilerSourceView() {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
         <div className="space-y-1">
           <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            Rust Compiler Project (i-lang)
+            Rust Compiler Project (i-lang v0.2)
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Zero-dependency Rust 2021 crate emitting modern opaque-pointer LLVM IR (<code className="font-mono text-xs">ptr</code>) and invoking <code className="font-mono text-xs">clang -O3</code>.
+            Zero-dependency Rust 2021 crate with lists, groups, scoped memory blocks, and <code className="font-mono text-xs">.github/workflows/test.yml</code> CI.
           </p>
         </div>
         <button

@@ -1,5 +1,5 @@
 import { tokenize } from './lexer';
-import type { Diagnostic, Expr, IType, Param, Program, Stmt, Token, TokenKind } from './types';
+import type { Diagnostic, Expr, GroupField, IType, NamedArg, Param, Program, Stmt, Token, TokenKind } from './types';
 
 class Parser {
   private pos = 0;
@@ -61,14 +61,32 @@ class Parser {
     this.skipNewlines();
     while (!this.isAtEnd()) {
       const stmt = this.parseStatement();
-      if (stmt) {
-        statements.push(stmt);
-      } else {
-        this.syncToLine();
-      }
+      if (stmt) statements.push(stmt);
+      else this.syncToLine();
       this.skipNewlines();
     }
     return { kind: 'program', statements };
+  }
+
+  private parseType(): IType | null {
+    const tok = this.peek();
+    if (tok.kind === 'TYPE') {
+      this.advance();
+      return tok.lexeme as IType;
+    }
+    if (tok.kind === 'IDENT') {
+      this.advance();
+      return { kind: 'group', name: tok.lexeme };
+    }
+    this.diagnostics.push({
+      severity: 'error',
+      phase: 'parser',
+      message: `Expected type name (got "${tok.lexeme || tok.kind}").`,
+      line: tok.line,
+      col: tok.col,
+      hint: 'Use int32, int64, float32, float64, bool, str, or a group name.',
+    });
+    return null;
   }
 
   private parseBlock(): Stmt[] {
@@ -103,44 +121,93 @@ class Parser {
 
     if (tok.kind === 'SAY') return this.parseSay();
     if (tok.kind === 'DEFINE') return this.parseFunction();
+    if (tok.kind === 'GROUP') return this.parseGroup();
+    if (tok.kind === 'MEMORY') return this.parseMemory();
     if (tok.kind === 'RETURN') return this.parseReturn();
     if (tok.kind === 'IF') return this.parseIf();
     if (tok.kind === 'WHILE') return this.parseWhile();
     if (tok.kind === 'FOR') return this.parseFor();
+    if (tok.kind === 'REPEAT') return this.parseRepeat();
 
-    // Variable declaration with annotation: name: type = expr
+    // Variable declaration with annotation: name: Type = expr
     if (tok.kind === 'IDENT' && this.peek(1).kind === 'COLON') {
       return this.parseTypedVar();
     }
 
-    // Variable assignment: name = expr
-    if (tok.kind === 'IDENT' && this.peek(1).kind === 'EQ') {
-      const nameTok = this.advance();
-      this.advance(); // '='
+    // Parse leading expression (covers expr statements, assignments, field/index assignments, compound assign)
+    const lhs = this.parseExpr();
+    if (!lhs) return null;
+
+    const assignTok = this.peek();
+    if (['EQ', 'PLUSEQ', 'MINUSEQ', 'STAREQ', 'SLASHEQ'].includes(assignTok.kind)) {
+      this.advance();
+      const op = assignTok.lexeme as '=' | '+=' | '-=' | '*=' | '/=';
       const value = this.parseExpr();
       if (!value) return null;
       this.match('NEWLINE');
-      return {
-        kind: 'var',
-        name: nameTok.lexeme,
-        value,
-        isReassign: false,
-        line: nameTok.line,
-        col: nameTok.col,
-      };
+
+      if (lhs.kind === 'ident') {
+        if (op === '=') {
+          return {
+            kind: 'var',
+            name: lhs.name,
+            value,
+            isReassign: false,
+            line: lhs.line,
+            col: lhs.col,
+          };
+        }
+        return {
+          kind: 'assign',
+          target: { kind: 'ident', name: lhs.name },
+          op,
+          value,
+          line: lhs.line,
+          col: lhs.col,
+        };
+      }
+
+      if (lhs.kind === 'field') {
+        return {
+          kind: 'assign',
+          target: { kind: 'field', target: lhs.target, field: lhs.field },
+          op,
+          value,
+          line: lhs.line,
+          col: lhs.col,
+        };
+      }
+
+      if (lhs.kind === 'index') {
+        return {
+          kind: 'assign',
+          target: { kind: 'index', target: lhs.target, index: lhs.index },
+          op,
+          value,
+          line: lhs.line,
+          col: lhs.col,
+        };
+      }
+
+      this.diagnostics.push({
+        severity: 'error',
+        phase: 'parser',
+        message: 'Invalid assignment target.',
+        line: assignTok.line,
+        col: assignTok.col,
+      });
+      return null;
     }
 
-    const expr = this.parseExpr();
-    if (!expr) return null;
     this.match('NEWLINE');
-    return { kind: 'expr', expr, line: tok.line, col: tok.col };
+    return { kind: 'expr', expr: lhs, line: tok.line, col: tok.col };
   }
 
   private parseTypedVar(): Stmt | null {
     const nameTok = this.advance();
     this.advance(); // ':'
-    const typeTok = this.expect('TYPE', 'Expected type name after ":"', 'Supported types: int32, int64, float32, float64, bool, str.');
-    if (!typeTok) return null;
+    const annotation = this.parseType();
+    if (!annotation) return null;
     if (!this.expect('EQ', 'Expected "=" after type annotation')) return null;
     const value = this.parseExpr();
     if (!value) return null;
@@ -148,12 +215,80 @@ class Parser {
     return {
       kind: 'var',
       name: nameTok.lexeme,
-      annotation: typeTok.lexeme as IType,
+      annotation,
       value,
       isReassign: false,
       line: nameTok.line,
       col: nameTok.col,
     };
+  }
+
+  private parseGroup(): Stmt | null {
+    const kw = this.advance();
+    const nameTok = this.expect('IDENT', 'Expected group name after "group"');
+    if (!nameTok) return null;
+    this.expect('COLON', 'Expected ":" after group name');
+    this.expect('NEWLINE', 'Expected newline before group fields');
+    this.skipNewlines();
+    if (!this.match('INDENT')) {
+      const tok = this.peek();
+      this.diagnostics.push({
+        severity: 'error',
+        phase: 'parser',
+        message: 'Expected indented field declarations inside group.',
+        line: tok.line,
+        col: tok.col,
+      });
+      return null;
+    }
+
+    const fields: GroupField[] = [];
+    this.skipNewlines();
+    while (!this.isAtEnd() && this.peek().kind !== 'DEDENT') {
+      const fTok = this.expect('IDENT', 'Expected field name inside group');
+      if (!fTok) {
+        this.syncToLine();
+        continue;
+      }
+      if (!this.expect('COLON', 'Expected ":" after field name')) {
+        this.syncToLine();
+        continue;
+      }
+      const fType = this.parseType();
+      if (fType) {
+        fields.push({ name: fTok.lexeme, type: fType, line: fTok.line, col: fTok.col });
+      }
+      this.match('NEWLINE');
+      this.skipNewlines();
+    }
+    this.match('DEDENT');
+
+    return { kind: 'group', name: nameTok.lexeme, fields, line: kw.line, col: kw.col };
+  }
+
+  private parseMemory(): Stmt | null {
+    const kw = this.advance();
+    const size = this.parseExpr();
+    if (!size) return null;
+    this.expect('BYTES', 'Expected "bytes" after memory size');
+    this.expect('AS', 'Expected "as" in memory block header');
+    const nameTok = this.expect('IDENT', 'Expected memory handle name after "as"');
+    if (!nameTok) return null;
+    this.expect('COLON', 'Expected ":" to begin memory block');
+    const body = this.parseBlock();
+    return { kind: 'memory', size, name: nameTok.lexeme, body, line: kw.line, col: kw.col };
+  }
+
+  private parseRepeat(): Stmt | null {
+    const kw = this.advance();
+    const varTok = this.expect('IDENT', 'Expected item variable name after "repeat"');
+    if (!varTok) return null;
+    this.expect('IN', 'Expected "in" in repeat loop');
+    const iterable = this.parseExpr();
+    if (!iterable) return null;
+    this.expect('COLON', 'Expected ":" after repeat iterable');
+    const body = this.parseBlock();
+    return { kind: 'repeat', variable: varTok.lexeme, iterable, body, line: kw.line, col: kw.col };
   }
 
   private parseSay(): Stmt | null {
@@ -190,9 +325,9 @@ class Parser {
         let pType: IType = 'int64';
         let explicit = false;
         if (this.match('COLON')) {
-          const tTok = this.expect('TYPE', 'Expected parameter type');
-          if (tTok) {
-            pType = tTok.lexeme as IType;
+          const parsedT = this.parseType();
+          if (parsedT) {
+            pType = parsedT;
             explicit = true;
           }
         }
@@ -203,8 +338,8 @@ class Parser {
     this.expect('RPAREN', 'Expected ")" after parameter list');
     let returnType: IType = 'void';
     if (this.match('ARROW')) {
-      const retTypeTok = this.expect('TYPE', 'Expected return type after "->"');
-      if (retTypeTok) returnType = retTypeTok.lexeme as IType;
+      const parsedRet = this.parseType();
+      if (parsedRet) returnType = parsedRet;
     }
     this.expect('COLON', 'Expected ":" to begin function body');
     const body = this.parseBlock();
@@ -235,8 +370,8 @@ class Parser {
       if (this.match('ELIF')) {
         // consumed elif
       } else {
-        this.advance(); // else
-        this.advance(); // if
+        this.advance();
+        this.advance();
       }
       const cond = this.parseExpr();
       if (!cond) break;
@@ -250,15 +385,7 @@ class Parser {
       elseBody = this.parseBlock();
     }
 
-    return {
-      kind: 'if',
-      condition,
-      thenBody,
-      elifs,
-      elseBody,
-      line: ifTok.line,
-      col: ifTok.col,
-    };
+    return { kind: 'if', condition, thenBody, elifs, elseBody, line: ifTok.line, col: ifTok.col };
   }
 
   private parseWhile(): Stmt | null {
@@ -284,16 +411,7 @@ class Parser {
     if (!end) return null;
     this.expect('COLON', 'Expected ":" after for range');
     const body = this.parseBlock();
-    return {
-      kind: 'for',
-      variable: varTok.lexeme,
-      start,
-      end,
-      inclusive,
-      body,
-      line: fTok.line,
-      col: fTok.col,
-    };
+    return { kind: 'for', variable: varTok.lexeme, start, end, inclusive, body, line: fTok.line, col: fTok.col };
   }
 
   private parseExpr(): Expr | null {
@@ -379,7 +497,45 @@ class Parser {
       if (!operand) return null;
       return { kind: 'unary', op: 'not', operand, line: tok.line, col: tok.col };
     }
-    return this.parsePrimary();
+    return this.parsePostfix();
+  }
+
+  private parsePostfix(): Expr | null {
+    let expr = this.parsePrimary();
+    while (expr) {
+      if (this.peek().kind === 'DOT') {
+        const dotTok = this.advance();
+        const memberTok = this.expect('IDENT', 'Expected field or method name after "."');
+        if (!memberTok) break;
+        if (this.match('LPAREN')) {
+          const args: Expr[] = [];
+          if (this.peek().kind !== 'RPAREN') {
+            do {
+              const a = this.parseExpr();
+              if (!a) break;
+              args.push(a);
+            } while (this.match('COMMA'));
+          }
+          this.expect('RPAREN', 'Expected ")" after method arguments');
+          expr = { kind: 'method', target: expr, name: memberTok.lexeme, args, line: dotTok.line, col: dotTok.col };
+        } else {
+          expr = { kind: 'field', target: expr, field: memberTok.lexeme, line: dotTok.line, col: dotTok.col };
+        }
+        continue;
+      }
+
+      if (this.peek().kind === 'LBRACKET') {
+        const brTok = this.advance();
+        const index = this.parseExpr();
+        if (!index) break;
+        this.expect('RBRACKET', 'Expected "]" after index expression');
+        expr = { kind: 'index', target: expr, index, line: brTok.line, col: brTok.col };
+        continue;
+      }
+
+      break;
+    }
+    return expr;
   }
 
   private parsePrimary(): Expr | null {
@@ -417,26 +573,46 @@ class Parser {
           const subParser = new Parser(subLex.tokens);
           const subExpr = subParser.parseExpr();
           this.diagnostics.push(...subParser.diagnostics.map((d) => ({ ...d, line: tok.line, col: tok.col })));
-          if (subExpr) {
-            parts.push({ kind: 'expr', expr: subExpr });
-          }
+          if (subExpr) parts.push({ kind: 'expr', expr: subExpr });
         }
       }
       return { kind: 'interp', parts, line: tok.line, col: tok.col };
     }
 
+    if (tok.kind === 'LBRACKET') {
+      this.advance();
+      const items: Expr[] = [];
+      if (this.peek().kind !== 'RBRACKET') {
+        do {
+          const item = this.parseExpr();
+          if (!item) break;
+          items.push(item);
+        } while (this.match('COMMA'));
+      }
+      this.expect('RBRACKET', 'Expected closing "]" for list literal');
+      return { kind: 'list', items, line: tok.line, col: tok.col };
+    }
+
     if (tok.kind === 'IDENT') {
       this.advance();
       if (this.match('LPAREN')) {
-        const args: Expr[] = [];
+        const args: NamedArg[] = [];
         if (this.peek().kind !== 'RPAREN') {
           do {
-            const arg = this.parseExpr();
-            if (!arg) break;
-            args.push(arg);
+            if (this.peek().kind === 'IDENT' && this.peek(1).kind === 'COLON') {
+              const nameTok = this.advance();
+              this.advance(); // ':'
+              const val = this.parseExpr();
+              if (!val) break;
+              args.push({ name: nameTok.lexeme, value: val });
+            } else {
+              const val = this.parseExpr();
+              if (!val) break;
+              args.push({ value: val });
+            }
           } while (this.match('COMMA'));
         }
-        this.expect('RPAREN', 'Expected ")" after function arguments');
+        this.expect('RPAREN', 'Expected ")" after call arguments');
         return { kind: 'call', callee: tok.lexeme, args, line: tok.line, col: tok.col };
       }
       return { kind: 'ident', name: tok.lexeme, line: tok.line, col: tok.col };

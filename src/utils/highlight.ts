@@ -5,12 +5,15 @@ export interface HighlightSegment {
   text: string;
 }
 
-const I_KEYWORDS = new Set(['say', 'define', 'fn', 'return', 'give', 'if', 'elif', 'else', 'while', 'for', 'in', 'and', 'or', 'not', 'true', 'false']);
+const I_KEYWORDS = new Set([
+  'say', 'define', 'fn', 'return', 'give', 'if', 'elif', 'else', 'while', 'for', 'repeat', 'in',
+  'group', 'memory', 'bytes', 'as', 'and', 'or', 'not', 'true', 'false',
+]);
 const I_TYPES = new Set(['int32', 'int64', 'float32', 'float64', 'bool', 'str', 'void']);
 
 const LLVM_KEYWORDS = new Set([
-  'define', 'declare', 'entry', 'ret', 'alloca', 'store', 'load', 'call', 'br', 'label',
-  'add', 'sub', 'mul', 'sdiv', 'srem', 'fadd', 'fsub', 'fmul', 'fdiv', 'frem', 'fneg',
+  'define', 'declare', 'entry', 'ret', 'alloca', 'store', 'load', 'call', 'br', 'label', 'type',
+  'getelementptr', 'inbounds', 'zext', 'add', 'sub', 'mul', 'sdiv', 'srem', 'fadd', 'fsub', 'fmul', 'fdiv', 'frem', 'fneg',
   'icmp', 'fcmp', 'eq', 'ne', 'slt', 'sle', 'sgt', 'sge', 'oeq', 'one', 'olt', 'ole', 'ogt', 'oge',
   'and', 'or', 'xor', 'select', 'trunc', 'sext', 'sitofp', 'fptrunc', 'fpext',
   'private', 'unnamed_addr', 'constant', 'align', 'nocapture', 'readonly', 'to', 'null', 'true', 'false',
@@ -22,11 +25,24 @@ const RUST_KEYWORDS = new Set([
   'return', 'mod', 'use', 'const', 'as', 'ref', 'self', 'Self', 'true', 'false', 'break', 'continue', 'Some', 'None', 'Ok', 'Err',
 ]);
 const RUST_TYPES = new Set([
-  'String', 'Vec', 'HashMap', 'Option', 'Result', 'usize', 'u8', 'i64', 'f64', 'bool', 'char', 'str', 'Path', 'PathBuf', 'Type', 'Expr', 'Stmt', 'Program', 'Token', 'Diagnostic',
+  'String', 'Vec', 'HashMap', 'Option', 'Result', 'Box', 'usize', 'u8', 'i64', 'f64', 'bool', 'char', 'str', 'Path', 'PathBuf', 'Type', 'Expr', 'Stmt', 'Program', 'Token', 'Diagnostic', 'GroupField', 'AssignTarget', 'NamedArg',
 ]);
 
-export function highlightLine(line: string, lang: 'i' | 'llvm' | 'rust' | 'toml' | 'markdown'): HighlightSegment[] {
+export function highlightLine(line: string, lang: 'i' | 'llvm' | 'rust' | 'toml' | 'markdown' | 'yaml'): HighlightSegment[] {
   if (lang === 'markdown') return [{ kind: 'plain', text: line }];
+
+  if (lang === 'yaml') {
+    if (line.trimStart().startsWith('#')) return [{ kind: 'comment', text: line }];
+    const colon = line.indexOf(':');
+    if (colon !== -1 && !line.trimStart().startsWith('- run')) {
+      return [
+        { kind: 'keyword', text: line.slice(0, colon) },
+        { kind: 'op', text: ':' },
+        { kind: 'string', text: line.slice(colon + 1) },
+      ];
+    }
+    return [{ kind: 'plain', text: line }];
+  }
 
   if (lang === 'toml') {
     if (line.trimStart().startsWith('#')) return [{ kind: 'comment', text: line }];
