@@ -163,6 +163,31 @@ impl Checker {
                     }
                     return Type::Group(callee.clone());
                 }
+                if callee == "write_file" {
+                    if args.len() != 2 {
+                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("write_file() expects 2 arguments (path, text), got {}", args.len())));
+                    }
+                    for (idx, arg) in args.iter().enumerate() {
+                        let got = self.check_expr(&arg.value);
+                        if got != Type::Str {
+                            let label = if idx == 0 { "path" } else { "text" };
+                            self.diags.push(Diagnostic::error(arg.value.line, arg.value.col, format!("write_file() {label} must be str, got {}", got.display_name())));
+                        }
+                    }
+                    return Type::Void;
+                }
+                if callee == "read_file" {
+                    if args.len() != 1 {
+                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("read_file() expects 1 argument (path), got {}", args.len())));
+                    }
+                    if let Some(arg) = args.first() {
+                        let got = self.check_expr(&arg.value);
+                        if got != Type::Str {
+                            self.diags.push(Diagnostic::error(arg.value.line, arg.value.col, format!("read_file() path must be str, got {}", got.display_name())));
+                        }
+                    }
+                    return Type::Str;
+                }
                 let sig = self.fns.get(callee).map(|s| (s.params.clone(), s.return_type.clone()));
                 match sig {
                     Some((params, ret)) => {
@@ -183,12 +208,16 @@ impl Checker {
                     }
                 }
             }
+            ExprKind::Ask(prompt) => {
+                self.check_expr(prompt);
+                Type::Str
+            }
         }
     }
 
     fn check_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::Group { .. } => {}
+            StmtKind::Group { .. } | StmtKind::Use(_) => {}
             StmtKind::Var { name, annotation, value } => {
                 let got = self.check_expr(value);
                 if let Some(target) = annotation {
@@ -354,7 +383,10 @@ struct Emitter {
     lbl_id: usize,
     terminated: bool,
     uses_list: bool,
+    uses_malloc: bool,
     uses_memory: bool,
+    uses_ask: bool,
+    uses_file_io: bool,
 }
 
 fn escape_llvm(s: &str) -> (String, usize) {
@@ -421,6 +453,7 @@ impl Emitter {
 
     fn emit_list_add(&mut self, list_ptr: &str, elem_ty: &Type, val_reg: String, val_ty: &Type) {
         self.uses_list = true;
+        self.uses_malloc = true;
         let elem_llvm = elem_ty.llvm_name();
         let elem_size = elem_ty.byte_size();
         let cv = self.coerce(val_reg, val_ty, elem_ty);
@@ -546,6 +579,7 @@ impl Emitter {
             ExprKind::Interp(_) => (self.intern("<interp>", ".str"), Type::Str),
             ExprKind::List(items) => {
                 self.uses_list = true;
+                self.uses_malloc = true;
                 let elem_ty = self.infer_list_elem(items);
                 let init_cap = items.len().max(4) as i64;
                 let elem_size = elem_ty.byte_size();
@@ -686,6 +720,12 @@ impl Emitter {
                     self.body.push(format!("  {loaded} = load %{callee}, ptr {tmp}"));
                     return (loaded, Type::Group(callee.clone()));
                 }
+                if callee == "write_file" {
+                    return self.emit_write_file(args);
+                }
+                if callee == "read_file" {
+                    return self.emit_read_file(args);
+                }
                 let (params, ret) = self.fn_sigs.get(callee).cloned().unwrap_or((vec![], Type::Void));
                 let mut rendered = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
@@ -703,10 +743,172 @@ impl Emitter {
                     (r, ret)
                 }
             }
+            ExprKind::Ask(prompt) => self.emit_ask(prompt),
         }
     }
 
-    fn emit_say(&mut self, expr: &Expr) {
+    fn emit_ask(&mut self, prompt: &Expr) -> (String, Type) {
+        self.uses_ask = true;
+        self.uses_malloc = true;
+
+        self.emit_printf(prompt, false);
+        let _fl = self.next_reg();
+        self.body.push(format!("  {_fl} = call i32 @fflush(ptr null)"));
+
+        let buf = self.next_reg();
+        self.body.push(format!("  {buf} = call ptr @malloc(i64 1024)"));
+        self.body.push(format!("  store i8 0, ptr {buf}"));
+
+        let stdin_ptr = self.next_reg();
+        let res_ptr = self.next_reg();
+        let is_null = self.next_reg();
+        let len_slot = self.next_reg();
+        self.body.push(format!("  {stdin_ptr} = load ptr, ptr @stdin"));
+        self.body.push(format!("  {res_ptr} = call ptr @fgets(ptr {buf}, i32 1024, ptr {stdin_ptr})"));
+        self.body.push(format!("  {is_null} = icmp eq ptr {res_ptr}, null"));
+        self.body.push(format!("  {len_slot} = alloca i64"));
+        self.body.push(format!("  store i64 0, ptr {len_slot}"));
+
+        let have_lbl = self.next_lbl("ask.have");
+        let trim_cond = self.next_lbl("ask.trim.cond");
+        let trim_check = self.next_lbl("ask.trim.check");
+        let trim_body = self.next_lbl("ask.trim.body");
+        let trim_end = self.next_lbl("ask.end");
+
+        self.body.push(format!("  br i1 {is_null}, label %{trim_end}, label %{have_lbl}"));
+
+        self.body.push(format!("{have_lbl}:"));
+        let raw_len = self.next_reg();
+        self.body.push(format!("  {raw_len} = call i64 @strlen(ptr {buf})"));
+        self.body.push(format!("  store i64 {raw_len}, ptr {len_slot}"));
+        self.body.push(format!("  br label %{trim_cond}"));
+
+        self.body.push(format!("{trim_cond}:"));
+        let cur_len = self.next_reg();
+        let has_chars = self.next_reg();
+        self.body.push(format!("  {cur_len} = load i64, ptr {len_slot}"));
+        self.body.push(format!("  {has_chars} = icmp sgt i64 {cur_len}, 0"));
+        self.body.push(format!("  br i1 {has_chars}, label %{trim_check}, label %{trim_end}"));
+
+        self.body.push(format!("{trim_check}:"));
+        let prev_idx = self.next_reg();
+        let ch_ptr = self.next_reg();
+        let ch = self.next_reg();
+        let is_nl = self.next_reg();
+        let is_cr = self.next_reg();
+        let is_eol = self.next_reg();
+        self.body.push(format!("  {prev_idx} = sub i64 {cur_len}, 1"));
+        self.body.push(format!("  {ch_ptr} = getelementptr inbounds i8, ptr {buf}, i64 {prev_idx}"));
+        self.body.push(format!("  {ch} = load i8, ptr {ch_ptr}"));
+        self.body.push(format!("  {is_nl} = icmp eq i8 {ch}, 10"));
+        self.body.push(format!("  {is_cr} = icmp eq i8 {ch}, 13"));
+        self.body.push(format!("  {is_eol} = or i1 {is_nl}, {is_cr}"));
+        self.body.push(format!("  br i1 {is_eol}, label %{trim_body}, label %{trim_end}"));
+
+        self.body.push(format!("{trim_body}:"));
+        self.body.push(format!("  store i8 0, ptr {ch_ptr}"));
+        self.body.push(format!("  store i64 {prev_idx}, ptr {len_slot}"));
+        self.body.push(format!("  br label %{trim_cond}"));
+
+        self.body.push(format!("{trim_end}:"));
+        (buf, Type::Str)
+    }
+
+    fn emit_write_file(&mut self, args: &[crate::ast::NamedArg]) -> (String, Type) {
+        self.uses_file_io = true;
+        let (path_reg, _) = self.emit_expr(&args[0].value);
+        let (text_reg, _) = self.emit_expr(&args[1].value);
+        let mode = self.intern("w", ".mode_w");
+
+        let fp = self.next_reg();
+        let is_null = self.next_reg();
+        self.body.push(format!("  {fp} = call ptr @fopen(ptr {path_reg}, ptr {mode})"));
+        self.body.push(format!("  {is_null} = icmp eq ptr {fp}, null"));
+
+        let err_lbl = self.next_lbl("write.err");
+        let ok_lbl = self.next_lbl("write.ok");
+        self.body.push(format!("  br i1 {is_null}, label %{err_lbl}, label %{ok_lbl}"));
+
+        self.body.push(format!("{err_lbl}:"));
+        let err_fmt = self.intern("error: could not open file '%s' for writing\n", ".err");
+        let err_call = self.next_reg();
+        self.body.push(format!("  {err_call} = call i32 (ptr, ...) @printf(ptr {err_fmt}, ptr {path_reg})"));
+        self.body.push("  call void @exit(i32 1)".to_string());
+        self.body.push("  unreachable".to_string());
+
+        self.body.push(format!("{ok_lbl}:"));
+        let put_res = self.next_reg();
+        let close_res = self.next_reg();
+        self.body.push(format!("  {put_res} = call i32 @fputs(ptr {text_reg}, ptr {fp})"));
+        self.body.push(format!("  {close_res} = call i32 @fclose(ptr {fp})"));
+        (String::new(), Type::Void)
+    }
+
+    fn emit_read_file(&mut self, args: &[crate::ast::NamedArg]) -> (String, Type) {
+        self.uses_file_io = true;
+        self.uses_malloc = true;
+        let (path_reg, _) = self.emit_expr(&args[0].value);
+        let mode = self.intern("rb", ".mode_rb");
+
+        let fp = self.next_reg();
+        let is_null = self.next_reg();
+        self.body.push(format!("  {fp} = call ptr @fopen(ptr {path_reg}, ptr {mode})"));
+        self.body.push(format!("  {is_null} = icmp eq ptr {fp}, null"));
+
+        let err_lbl = self.next_lbl("read.err");
+        let ok_lbl = self.next_lbl("read.ok");
+        self.body.push(format!("  br i1 {is_null}, label %{err_lbl}, label %{ok_lbl}"));
+
+        self.body.push(format!("{err_lbl}:"));
+        let err_fmt = self.intern("error: could not open file '%s' for reading\n", ".err");
+        let err_call = self.next_reg();
+        self.body.push(format!("  {err_call} = call i32 (ptr, ...) @printf(ptr {err_fmt}, ptr {path_reg})"));
+        self.body.push("  call void @exit(i32 1)".to_string());
+        self.body.push("  unreachable".to_string());
+
+        self.body.push(format!("{ok_lbl}:"));
+        let seek_end = self.next_reg();
+        let raw_size = self.next_reg();
+        let neg_size = self.next_reg();
+        let file_size = self.next_reg();
+        let seek_set = self.next_reg();
+        let alloc_size = self.next_reg();
+        let buf = self.next_reg();
+        let buf_null = self.next_reg();
+        self.body.push(format!("  {seek_end} = call i32 @fseek(ptr {fp}, i64 0, i32 2)"));
+        self.body.push(format!("  {raw_size} = call i64 @ftell(ptr {fp})"));
+        self.body.push(format!("  {neg_size} = icmp slt i64 {raw_size}, 0"));
+        self.body.push(format!("  {file_size} = select i1 {neg_size}, i64 0, i64 {raw_size}"));
+        self.body.push(format!("  {seek_set} = call i32 @fseek(ptr {fp}, i64 0, i32 0)"));
+        self.body.push(format!("  {alloc_size} = add i64 {file_size}, 1"));
+        self.body.push(format!("  {buf} = call ptr @malloc(i64 {alloc_size})"));
+        self.body.push(format!("  {buf_null} = icmp eq ptr {buf}, null"));
+
+        let oom_lbl = self.next_lbl("read.oom");
+        let cont_lbl = self.next_lbl("read.cont");
+        self.body.push(format!("  br i1 {buf_null}, label %{oom_lbl}, label %{cont_lbl}"));
+
+        self.body.push(format!("{oom_lbl}:"));
+        let oom_fmt = self.intern("error: out of memory reading file '%s'\n", ".err");
+        let oom_call = self.next_reg();
+        let oom_close = self.next_reg();
+        self.body.push(format!("  {oom_call} = call i32 (ptr, ...) @printf(ptr {oom_fmt}, ptr {path_reg})"));
+        self.body.push(format!("  {oom_close} = call i32 @fclose(ptr {fp})"));
+        self.body.push("  call void @exit(i32 1)".to_string());
+        self.body.push("  unreachable".to_string());
+
+        self.body.push(format!("{cont_lbl}:"));
+        let nread = self.next_reg();
+        let end_ptr = self.next_reg();
+        let close_res = self.next_reg();
+        self.body.push(format!("  {nread} = call i64 @fread(ptr {buf}, i64 1, i64 {file_size}, ptr {fp})"));
+        self.body.push(format!("  {end_ptr} = getelementptr inbounds i8, ptr {buf}, i64 {nread}"));
+        self.body.push(format!("  store i8 0, ptr {end_ptr}"));
+        self.body.push(format!("  {close_res} = call i32 @fclose(ptr {fp})"));
+        (buf, Type::Str)
+    }
+
+    fn emit_printf(&mut self, expr: &Expr, add_newline: bool) {
         let mut fmt = String::new();
         let mut args = Vec::new();
 
@@ -725,7 +927,9 @@ impl Emitter {
             self.push_printf_arg(&mut fmt, &mut args, reg, &ty);
         }
 
-        fmt.push('\n');
+        if add_newline {
+            fmt.push('\n');
+        }
         let fmt_global = self.intern(&fmt, ".fmt");
         let r = self.next_reg();
         if args.is_empty() {
@@ -733,6 +937,10 @@ impl Emitter {
         } else {
             self.body.push(format!("  {r} = call i32 (ptr, ...) @printf(ptr {fmt_global}, {})", args.join(", ")));
         }
+    }
+
+    fn emit_say(&mut self, expr: &Expr) {
+        self.emit_printf(expr, true);
     }
 
     fn push_printf_arg(&mut self, fmt: &mut String, args: &mut Vec<String>, reg: String, ty: &Type) {
@@ -771,7 +979,7 @@ impl Emitter {
     fn emit_stmt(&mut self, stmt: &Stmt) {
         if self.terminated { return; }
         match &stmt.kind {
-            StmtKind::Group { .. } | StmtKind::Fn { .. } => {}
+            StmtKind::Group { .. } | StmtKind::Fn { .. } | StmtKind::Use(_) => {}
             StmtKind::Var { name, annotation, value } => {
                 let (v, vt) = self.emit_expr(value);
                 if annotation.is_none() {
@@ -1036,7 +1244,10 @@ pub fn emit_llvm_ir(program: &Program) -> String {
         lbl_id: 0,
         terminated: false,
         uses_list: false,
+        uses_malloc: false,
         uses_memory: false,
+        uses_ask: false,
+        uses_file_io: false,
     };
 
     for stmt in &program.statements {
@@ -1100,17 +1311,34 @@ pub fn emit_llvm_ir(program: &Program) -> String {
 
     let mut out = String::new();
     let _ = writeln!(out, "; ModuleID = \"i_lang_module\"");
-    let _ = writeln!(out, "; Generated by I v0.2 compiler (opaque pointers enabled)");
+    let _ = writeln!(out, "; Generated by I v0.3 compiler (opaque pointers enabled)");
     let _ = writeln!(out, "; Compile with: clang -O3 output.ll -o program");
     let _ = writeln!(out);
     let _ = writeln!(out, "declare i32 @printf(ptr, ...)");
-    if em.uses_list {
+    if em.uses_malloc {
         let _ = writeln!(out, "declare ptr @malloc(i64)");
+    }
+    if em.uses_list {
         let _ = writeln!(out, "declare ptr @realloc(ptr, i64)");
     }
     if em.uses_memory {
         let _ = writeln!(out, "declare ptr @calloc(i64, i64)");
         let _ = writeln!(out, "declare void @free(ptr)");
+    }
+    if em.uses_ask {
+        let _ = writeln!(out, "@stdin = external global ptr");
+        let _ = writeln!(out, "declare ptr @fgets(ptr, i32, ptr)");
+        let _ = writeln!(out, "declare i32 @fflush(ptr)");
+        let _ = writeln!(out, "declare i64 @strlen(ptr)");
+    }
+    if em.uses_file_io {
+        let _ = writeln!(out, "declare ptr @fopen(ptr, ptr)");
+        let _ = writeln!(out, "declare i32 @fputs(ptr, ptr)");
+        let _ = writeln!(out, "declare i32 @fseek(ptr, i64, i32)");
+        let _ = writeln!(out, "declare i64 @ftell(ptr)");
+        let _ = writeln!(out, "declare i64 @fread(ptr, i64, i64, ptr)");
+        let _ = writeln!(out, "declare i32 @fclose(ptr)");
+        let _ = writeln!(out, "declare void @exit(i32)");
     }
     let _ = writeln!(out);
     if em.uses_list {

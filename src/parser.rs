@@ -106,6 +106,12 @@ impl<'a> Parser<'a> {
                 self.match_kind(&TokenKind::Newline);
                 Some(Stmt { kind: StmtKind::Say(expr), line: tok.line, col: tok.col })
             }
+            TokenKind::Use => {
+                self.advance();
+                let path_tok = self.expect(TokenKind::Str, "expected file path string after 'use'")?;
+                self.match_kind(&TokenKind::Newline);
+                Some(Stmt { kind: StmtKind::Use(path_tok.lexeme), line: tok.line, col: tok.col })
+            }
             TokenKind::Return => {
                 self.advance();
                 if matches!(self.peek(0).kind, TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof) {
@@ -442,6 +448,11 @@ impl<'a> Parser<'a> {
                 } else {
                     Some(Expr { kind: ExprKind::Ident(tok.lexeme), line: tok.line, col: tok.col })
                 }
+            }
+            TokenKind::Ask => {
+                self.advance();
+                let prompt = self.parse_expr()?;
+                Some(Expr { kind: ExprKind::Ask(Box::new(prompt)), line: tok.line, col: tok.col })
             }
             TokenKind::LParen => {
                 self.advance();

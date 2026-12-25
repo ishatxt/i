@@ -16,6 +16,8 @@ pub enum TokenKind {
     Ident,
     Type,
     Say,
+    Ask,
+    Use,
     Define,
     Return,
     If,
@@ -75,6 +77,8 @@ pub struct Token {
 fn keyword(word: &str) -> Option<TokenKind> {
     match word {
         "say" => Some(TokenKind::Say),
+        "ask" => Some(TokenKind::Ask),
+        "use" => Some(TokenKind::Use),
         "define" | "fn" => Some(TokenKind::Define),
         "return" | "give" => Some(TokenKind::Return),
         "if" => Some(TokenKind::If),

@@ -38,3 +38,7 @@ jobs:
         run: |
           ./target/release/i build examples/milestone2.i -o build_milestone2
           ./build_milestone2
+
+      - name: Run examples/milestone3.i with piped input
+        run: |
+          echo "Alex" | ./target/release/i run examples/milestone3.i

@@ -124,6 +124,7 @@ pub enum ExprKind {
     Unary { op: String, operand: Box<Expr> },
     Binary { op: String, left: Box<Expr>, right: Box<Expr> },
     Call { callee: String, args: Vec<NamedArg> },
+    Ask(Box<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +162,7 @@ pub enum StmtKind {
     Fn { name: String, params: Vec<Param>, return_type: Type, body: Vec<Stmt> },
     Group { name: String, fields: Vec<GroupField> },
     Memory { size: Expr, name: String, body: Vec<Stmt> },
+    Use(String),
     If { condition: Expr, then_body: Vec<Stmt>, elifs: Vec<(Expr, Vec<Stmt>)>, else_body: Vec<Stmt> },
     While { condition: Expr, body: Vec<Stmt> },
     For { variable: String, start: Expr, end: Expr, inclusive: bool, body: Vec<Stmt> },

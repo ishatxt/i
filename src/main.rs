@@ -3,16 +3,18 @@ mod codegen;
 mod lexer;
 mod parser;
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use ast::Diagnostic;
+use ast::{Diagnostic, Program, Stmt, StmtKind};
 
 fn print_usage() {
-    eprintln!("I Language Compiler v0.2");
+    eprintln!("I Language Compiler v0.3");
     eprintln!();
     eprintln!("Usage:");
+    eprintln!("  i run <file.i>                    Compile with clang -O3 and execute immediately");
     eprintln!("  i build <file.i> [-o <output>]    Emit LLVM IR (.ll) and compile with clang -O3");
     eprintln!("  i emit-ir <file.i> [-o <file.ll>] Emit modern LLVM IR (.ll) only");
     eprintln!("  i check <file.i>                  Run lexer, parser, and type checker");
@@ -48,6 +50,79 @@ fn report_diagnostics(path: &Path, source: &str, diags: &[Diagnostic]) {
     }
 }
 
+fn load_file_recursive(
+    file_path: &Path,
+    is_entry: bool,
+    visited: &mut HashSet<PathBuf>,
+    imported_defs: &mut Vec<Stmt>,
+    entry_stmts: &mut Vec<Stmt>,
+) -> Result<(), ()> {
+    let canonical = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    if !visited.insert(canonical) {
+        return Ok(());
+    }
+
+    let source = match fs::read_to_string(file_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: cannot read '{}': {}", file_path.display(), err);
+            return Err(());
+        }
+    };
+
+    let tokens = match lexer::tokenize(&source) {
+        Ok(t) => t,
+        Err(diags) => {
+            report_diagnostics(file_path, &source, &diags);
+            return Err(());
+        }
+    };
+
+    let program = match parser::parse(&tokens) {
+        Ok(p) => p,
+        Err(diags) => {
+            report_diagnostics(file_path, &source, &diags);
+            return Err(());
+        }
+    };
+
+    let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+
+    for stmt in program.statements {
+        match &stmt.kind {
+            StmtKind::Use(rel) => {
+                let target = base_dir.join(rel);
+                load_file_recursive(&target, false, visited, imported_defs, entry_stmts)?;
+            }
+            StmtKind::Fn { .. } | StmtKind::Group { .. } => {
+                if is_entry {
+                    entry_stmts.push(stmt);
+                } else {
+                    imported_defs.push(stmt);
+                }
+            }
+            _ => {
+                if is_entry {
+                    entry_stmts.push(stmt);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn load_program_with_imports(entry_path: &Path) -> Result<Program, ()> {
+    let mut visited = HashSet::new();
+    let mut imported_defs = Vec::new();
+    let mut entry_stmts = Vec::new();
+
+    load_file_recursive(entry_path, true, &mut visited, &mut imported_defs, &mut entry_stmts)?;
+
+    imported_defs.extend(entry_stmts);
+    Ok(Program { statements: imported_defs })
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -71,31 +146,13 @@ fn main() {
         }
     }
 
-    let source = match fs::read_to_string(&input_path) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("error: cannot read '{}': {}", input_path.display(), err);
-            process::exit(1);
-        }
-    };
-
-    let tokens = match lexer::tokenize(&source) {
-        Ok(t) => t,
-        Err(diags) => {
-            report_diagnostics(&input_path, &source, &diags);
-            process::exit(1);
-        }
-    };
-
-    let program = match parser::parse(&tokens) {
+    let program = match load_program_with_imports(&input_path) {
         Ok(p) => p,
-        Err(diags) => {
-            report_diagnostics(&input_path, &source, &diags);
-            process::exit(1);
-        }
+        Err(()) => process::exit(1),
     };
 
     if let Err(diags) = codegen::check(&program) {
+        let source = fs::read_to_string(&input_path).unwrap_or_default();
         report_diagnostics(&input_path, &source, &diags);
         process::exit(1);
     }
@@ -132,6 +189,32 @@ fn main() {
                 process::exit(1);
             }
             println!("built {} (via clang -O3 from {})", bin_path.display(), ll_path.display());
+        }
+        "run" => {
+            let pid = process::id();
+            let tmp_dir = env::temp_dir();
+            let ll_path = tmp_dir.join(format!("i_run_{stem}_{pid}.ll"));
+            let bin_path = tmp_dir.join(format!("i_run_{stem}_{pid}"));
+            if let Err(err) = fs::write(&ll_path, &llvm_ir) {
+                eprintln!("error: failed to write '{}': {}", ll_path.display(), err);
+                process::exit(1);
+            }
+            if let Err(msg) = invoke_clang(&ll_path, &bin_path) {
+                let _ = fs::remove_file(&ll_path);
+                let _ = fs::remove_file(&bin_path);
+                eprintln!("error: {msg}");
+                process::exit(1);
+            }
+            let status = Command::new(&bin_path).status();
+            let _ = fs::remove_file(&ll_path);
+            let _ = fs::remove_file(&bin_path);
+            match status {
+                Ok(s) => process::exit(s.code().unwrap_or(1)),
+                Err(err) => {
+                    eprintln!("error: failed to execute '{}': {err}", bin_path.display());
+                    process::exit(1);
+                }
+            }
         }
         _ => {
             eprintln!("error: unknown command '{cmd}'");
