@@ -7,6 +7,8 @@ pub enum Type {
     Bool,
     Str,
     Mem,
+    RawPtr,
+    Ptr(Box<Type>),
     Void,
     List(Box<Type>),
     Group(String),
@@ -21,6 +23,7 @@ impl Type {
             "float64" => Some(Self::Float64),
             "bool" => Some(Self::Bool),
             "str" => Some(Self::Str),
+            "ptr" => Some(Self::RawPtr),
             "void" => Some(Self::Void),
             _ => None,
         }
@@ -33,7 +36,7 @@ impl Type {
             Self::Float32 => "float".to_string(),
             Self::Float64 => "double".to_string(),
             Self::Bool => "i1".to_string(),
-            Self::Str | Self::Mem | Self::List(_) => "ptr".to_string(),
+            Self::Str | Self::Mem | Self::RawPtr | Self::Ptr(_) | Self::List(_) => "ptr".to_string(),
             Self::Void => "void".to_string(),
             Self::Group(name) => format!("%{name}"),
         }
@@ -48,6 +51,8 @@ impl Type {
             Self::Bool => "bool".to_string(),
             Self::Str => "str".to_string(),
             Self::Mem => "mem".to_string(),
+            Self::RawPtr => "ptr".to_string(),
+            Self::Ptr(inner) => format!("ptr of {}", inner.display_name()),
             Self::Void => "void".to_string(),
             Self::List(inner) => format!("list<{}>", inner.display_name()),
             Self::Group(name) => name.clone(),
@@ -57,7 +62,7 @@ impl Type {
     pub fn byte_size(&self) -> i64 {
         match self {
             Self::Int32 | Self::Float32 => 4,
-            Self::Int64 | Self::Float64 | Self::Str | Self::Mem | Self::List(_) | Self::Group(_) => 8,
+            Self::Int64 | Self::Float64 | Self::Str | Self::Mem | Self::RawPtr | Self::Ptr(_) | Self::List(_) | Self::Group(_) => 8,
             Self::Bool => 1,
             Self::Void => 0,
         }
@@ -114,6 +119,7 @@ pub enum ExprKind {
     Int(i64),
     Float(f64),
     Bool(bool),
+    Null,
     Str(String),
     Interp(Vec<InterpPart>),
     List(Vec<Expr>),
@@ -125,6 +131,8 @@ pub enum ExprKind {
     Binary { op: String, left: Box<Expr>, right: Box<Expr> },
     Call { callee: String, args: Vec<NamedArg> },
     Ask(Box<Expr>),
+    AddressOf(Box<Expr>),
+    ValueAt(Box<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +152,7 @@ pub enum AssignTarget {
     Ident(String),
     Field { target: Expr, field: String },
     Index { target: Expr, index: Expr },
+    ValueAt(Expr),
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +172,8 @@ pub enum StmtKind {
     Group { name: String, fields: Vec<GroupField> },
     Memory { size: Expr, name: String, body: Vec<Stmt> },
     Use(String),
+    Link(String),
+    External { name: String, params: Vec<Param>, return_type: Type },
     If { condition: Expr, then_body: Vec<Stmt>, elifs: Vec<(Expr, Vec<Stmt>)>, else_body: Vec<Stmt> },
     While { condition: Expr, body: Vec<Stmt> },
     For { variable: String, start: Expr, end: Expr, inclusive: bool, body: Vec<Stmt> },

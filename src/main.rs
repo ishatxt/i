@@ -11,7 +11,7 @@ use std::process::{self, Command};
 use ast::{Diagnostic, Program, Stmt, StmtKind};
 
 fn print_usage() {
-    eprintln!("I Language Compiler v0.3");
+    eprintln!("I Language Compiler v0.4");
     eprintln!();
     eprintln!("Usage:");
     eprintln!("  i run <file.i>                    Compile with clang -O3 and execute immediately");
@@ -20,12 +20,32 @@ fn print_usage() {
     eprintln!("  i check <file.i>                  Run lexer, parser, and type checker");
 }
 
-fn invoke_clang(ll_path: &Path, bin_path: &Path) -> Result<(), String> {
-    let output = Command::new("clang")
-        .arg("-O3")
-        .arg(ll_path)
-        .arg("-o")
-        .arg(bin_path)
+fn collect_link_libs(program: &Program) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut libs = Vec::new();
+    for stmt in &program.statements {
+        if let StmtKind::Link(name) = &stmt.kind {
+            let flag = if name.starts_with("-l") {
+                name.clone()
+            } else {
+                format!("-l{name}")
+            };
+            if seen.insert(flag.clone()) {
+                libs.push(flag);
+            }
+        }
+    }
+    libs
+}
+
+fn invoke_clang(ll_path: &Path, bin_path: &Path, link_libs: &[String]) -> Result<(), String> {
+    let mut cmd = Command::new("clang");
+    cmd.arg("-O3").arg(ll_path).arg("-o").arg(bin_path);
+    for flag in link_libs {
+        cmd.arg(flag);
+    }
+
+    let output = cmd
         .output()
         .map_err(|err| format!("failed to launch clang (is LLVM/clang installed?): {err}"))?;
 
@@ -94,7 +114,10 @@ fn load_file_recursive(
                 let target = base_dir.join(rel);
                 load_file_recursive(&target, false, visited, imported_defs, entry_stmts)?;
             }
-            StmtKind::Fn { .. } | StmtKind::Group { .. } => {
+            StmtKind::Fn { .. }
+            | StmtKind::Group { .. }
+            | StmtKind::External { .. }
+            | StmtKind::Link(_) => {
                 if is_entry {
                     entry_stmts.push(stmt);
                 } else {
@@ -163,6 +186,7 @@ fn main() {
     }
 
     let llvm_ir = codegen::emit_llvm_ir(&program);
+    let link_libs = collect_link_libs(&program);
     let stem = input_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -184,7 +208,7 @@ fn main() {
                 eprintln!("error: failed to write '{}': {}", ll_path.display(), err);
                 process::exit(1);
             }
-            if let Err(msg) = invoke_clang(&ll_path, &bin_path) {
+            if let Err(msg) = invoke_clang(&ll_path, &bin_path, &link_libs) {
                 eprintln!("error: {msg}");
                 process::exit(1);
             }
@@ -199,7 +223,7 @@ fn main() {
                 eprintln!("error: failed to write '{}': {}", ll_path.display(), err);
                 process::exit(1);
             }
-            if let Err(msg) = invoke_clang(&ll_path, &bin_path) {
+            if let Err(msg) = invoke_clang(&ll_path, &bin_path, &link_libs) {
                 let _ = fs::remove_file(&ll_path);
                 let _ = fs::remove_file(&bin_path);
                 eprintln!("error: {msg}");

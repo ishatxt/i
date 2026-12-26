@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use crate::ast::{AssignTarget, Diagnostic, Expr, ExprKind, GroupField, InterpPart, Program, Stmt, StmtKind, Type};
 
@@ -12,6 +12,8 @@ fn is_assignable(target: &Type, value: &Type) -> bool {
     if target.is_int() && value.is_int() { return true; }
     if *target == Type::Float64 && (value.is_float() || value.is_int()) { return true; }
     if *target == Type::Float32 && (*value == Type::Float32 || value.is_int()) { return true; }
+    if *target == Type::RawPtr && matches!(value, Type::RawPtr | Type::Ptr(_) | Type::Mem | Type::Str) { return true; }
+    if matches!(target, Type::Ptr(_)) && *value == Type::RawPtr { return true; }
     false
 }
 
@@ -46,6 +48,7 @@ impl Checker {
             ExprKind::Int(_) => Type::Int64,
             ExprKind::Float(_) => Type::Float64,
             ExprKind::Bool(_) => Type::Bool,
+            ExprKind::Null => Type::RawPtr,
             ExprKind::Str(_) => Type::Str,
             ExprKind::Interp(parts) => {
                 for part in parts {
@@ -79,8 +82,8 @@ impl Checker {
                     self.diags.push(Diagnostic::error(index.line, index.col, "index must be an integer"));
                 }
                 match tt {
-                    Type::Mem => Type::Int64,
-                    Type::List(elem) => *elem,
+                    Type::Mem | Type::RawPtr => Type::Int64,
+                    Type::List(elem) | Type::Ptr(elem) => *elem,
                     other => {
                         self.diags.push(Diagnostic::error(expr.line, expr.col, format!("cannot index type {}", other.display_name())));
                         Type::Int64
@@ -212,12 +215,35 @@ impl Checker {
                 self.check_expr(prompt);
                 Type::Str
             }
+            ExprKind::AddressOf(target) => {
+                let inner = self.check_expr(target);
+                if !matches!(target.kind, ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::ValueAt(_)) {
+                    self.diags.push(Diagnostic::error(target.line, target.col, "cannot take address of a temporary value"));
+                    return Type::RawPtr;
+                }
+                if inner == Type::Mem {
+                    Type::RawPtr
+                } else {
+                    Type::Ptr(Box::new(inner))
+                }
+            }
+            ExprKind::ValueAt(ptr_expr) => {
+                let pt = self.check_expr(ptr_expr);
+                match pt {
+                    Type::Ptr(inner) => *inner,
+                    Type::RawPtr | Type::Mem => Type::Int64,
+                    other => {
+                        self.diags.push(Diagnostic::error(ptr_expr.line, ptr_expr.col, format!("cannot read 'value at' non-pointer type {}", other.display_name())));
+                        Type::Int64
+                    }
+                }
+            }
         }
     }
 
     fn check_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::Group { .. } | StmtKind::Use(_) => {}
+            StmtKind::Group { .. } | StmtKind::Use(_) | StmtKind::Link(_) | StmtKind::External { .. } => {}
             StmtKind::Var { name, annotation, value } => {
                 let got = self.check_expr(value);
                 if let Some(target) = annotation {
@@ -250,9 +276,20 @@ impl Checker {
                         let ot = self.check_expr(target);
                         self.check_expr(index);
                         match ot {
-                            Type::Mem => Type::Int64,
-                            Type::List(elem) => *elem,
+                            Type::Mem | Type::RawPtr => Type::Int64,
+                            Type::List(elem) | Type::Ptr(elem) => *elem,
                             _ => Type::Int64,
+                        }
+                    }
+                    AssignTarget::ValueAt(ptr_expr) => {
+                        let pt = self.check_expr(ptr_expr);
+                        match pt {
+                            Type::Ptr(inner) => *inner,
+                            Type::RawPtr | Type::Mem => Type::Int64,
+                            other => {
+                                self.diags.push(Diagnostic::error(ptr_expr.line, ptr_expr.col, format!("cannot assign 'value at' non-pointer type {}", other.display_name())));
+                                Type::Int64
+                            }
                         }
                     }
                 };
@@ -351,7 +388,8 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
     for stmt in &program.statements {
         match &stmt.kind {
             StmtKind::Group { name, fields } => { checker.groups.insert(name.clone(), fields.clone()); }
-            StmtKind::Fn { name, params, return_type, .. } => {
+            StmtKind::Fn { name, params, return_type, .. }
+            | StmtKind::External { name, params, return_type } => {
                 checker.fns.insert(name.clone(), FnSig { params: params.iter().map(|p| p.ty.clone()).collect(), return_type: return_type.clone() });
             }
             _ => {}
@@ -518,17 +556,32 @@ impl Emitter {
                 }
                 None
             }
+            ExprKind::ValueAt(ptr_expr) => {
+                let (p_reg, pt) = self.emit_expr(ptr_expr);
+                match pt {
+                    Type::Ptr(inner) => Some((p_reg, *inner, false)),
+                    Type::RawPtr | Type::Mem => Some((p_reg, Type::Int64, true)),
+                    _ => None,
+                }
+            }
             ExprKind::Index { target, index } => {
                 let (iv, it) = self.emit_expr(index);
                 let idx64 = self.coerce(iv, &it, &Type::Int64);
                 let (base_ptr, base_ty, _) = self.emit_expr_ptr(target)?;
                 match base_ty {
-                    Type::Mem => {
+                    Type::Mem | Type::RawPtr => {
                         let raw_ptr = self.next_reg();
                         let gep = self.next_reg();
                         self.body.push(format!("  {raw_ptr} = load ptr, ptr {base_ptr}"));
                         self.body.push(format!("  {gep} = getelementptr inbounds i8, ptr {raw_ptr}, i64 {idx64}"));
                         Some((gep, Type::Int64, true))
+                    }
+                    Type::Ptr(elem) => {
+                        let raw_ptr = self.next_reg();
+                        let gep = self.next_reg();
+                        self.body.push(format!("  {raw_ptr} = load ptr, ptr {base_ptr}"));
+                        self.body.push(format!("  {gep} = getelementptr inbounds {}, ptr {raw_ptr}, i64 {idx64}", elem.llvm_name()));
+                        Some((gep, *elem, false))
                     }
                     Type::List(elem) => {
                         let list_ptr = self.next_reg();
@@ -575,6 +628,7 @@ impl Emitter {
                 (lit, Type::Float64)
             }
             ExprKind::Bool(b) => (if *b { "1" } else { "0" }.to_string(), Type::Bool),
+            ExprKind::Null => ("null".to_string(), Type::RawPtr),
             ExprKind::Str(s) => (self.intern(s, ".str"), Type::Str),
             ExprKind::Interp(_) => (self.intern("<interp>", ".str"), Type::Str),
             ExprKind::List(items) => {
@@ -744,6 +798,34 @@ impl Emitter {
                 }
             }
             ExprKind::Ask(prompt) => self.emit_ask(prompt),
+            ExprKind::AddressOf(target) => {
+                let Some((ptr, ty, is_byte)) = self.emit_expr_ptr(target) else {
+                    return ("null".to_string(), Type::RawPtr);
+                };
+                if is_byte || ty == Type::Mem {
+                    (ptr, Type::RawPtr)
+                } else {
+                    (ptr, Type::Ptr(Box::new(ty)))
+                }
+            }
+            ExprKind::ValueAt(ptr_expr) => {
+                let (p_reg, pt) = self.emit_expr(ptr_expr);
+                match pt {
+                    Type::Ptr(inner) => {
+                        let r = self.next_reg();
+                        self.body.push(format!("  {r} = load {}, ptr {p_reg}", inner.llvm_name()));
+                        (r, *inner)
+                    }
+                    Type::RawPtr | Type::Mem => {
+                        let raw = self.next_reg();
+                        let ext = self.next_reg();
+                        self.body.push(format!("  {raw} = load i8, ptr {p_reg}"));
+                        self.body.push(format!("  {ext} = zext i8 {raw} to i64"));
+                        (ext, Type::Int64)
+                    }
+                    _ => ("0".to_string(), Type::Int64),
+                }
+            }
         }
     }
 
@@ -979,7 +1061,7 @@ impl Emitter {
     fn emit_stmt(&mut self, stmt: &Stmt) {
         if self.terminated { return; }
         match &stmt.kind {
-            StmtKind::Group { .. } | StmtKind::Fn { .. } | StmtKind::Use(_) => {}
+            StmtKind::Group { .. } | StmtKind::Fn { .. } | StmtKind::Use(_) | StmtKind::Link(_) | StmtKind::External { .. } => {}
             StmtKind::Var { name, annotation, value } => {
                 let (v, vt) = self.emit_expr(value);
                 if annotation.is_none() {
@@ -1007,6 +1089,14 @@ impl Emitter {
                     AssignTarget::Index { target, index } => {
                         let e = Expr { kind: ExprKind::Index { target: Box::new(target.clone()), index: Box::new(index.clone()) }, line: stmt.line, col: stmt.col };
                         self.emit_expr_ptr(&e)
+                    }
+                    AssignTarget::ValueAt(ptr_expr) => {
+                        let (p_reg, pt) = self.emit_expr(ptr_expr);
+                        match pt {
+                            Type::Ptr(inner) => Some((p_reg, *inner, false)),
+                            Type::RawPtr | Type::Mem => Some((p_reg, Type::Int64, true)),
+                            _ => None,
+                        }
                     }
                 };
                 let Some((ptr, ty, is_byte)) = ptr_info else { return; };
@@ -1250,6 +1340,7 @@ pub fn emit_llvm_ir(program: &Program) -> String {
         uses_file_io: false,
     };
 
+    let mut external_decls: Vec<(String, Vec<Type>, Type)> = Vec::new();
     for stmt in &program.statements {
         match &stmt.kind {
             StmtKind::Group { name, fields } => {
@@ -1259,6 +1350,11 @@ pub fn emit_llvm_ir(program: &Program) -> String {
             }
             StmtKind::Fn { name, params, return_type, .. } => {
                 em.fn_sigs.insert(name.clone(), (params.iter().map(|p| p.ty.clone()).collect(), return_type.clone()));
+            }
+            StmtKind::External { name, params, return_type } => {
+                let ptypes: Vec<Type> = params.iter().map(|p| p.ty.clone()).collect();
+                em.fn_sigs.insert(name.clone(), (ptypes.clone(), return_type.clone()));
+                external_decls.push((name.clone(), ptypes, return_type.clone()));
             }
             _ => {}
         }
@@ -1286,7 +1382,7 @@ pub fn emit_llvm_ir(program: &Program) -> String {
                 em.body.push(match return_type {
                     Type::Void => "  ret void".to_string(),
                     Type::Float32 | Type::Float64 => format!("  ret {} 0.0", return_type.llvm_name()),
-                    Type::Str | Type::Mem | Type::List(_) => "  ret ptr null".to_string(),
+                    Type::Str | Type::Mem | Type::RawPtr | Type::Ptr(_) | Type::List(_) => "  ret ptr null".to_string(),
                     _ => format!("  ret {} 0", return_type.llvm_name()),
                 });
             }
@@ -1303,42 +1399,75 @@ pub fn emit_llvm_ir(program: &Program) -> String {
     em.scopes = vec![HashMap::new()];
     em.mem_cleanup.clear();
     for stmt in &program.statements {
-        if !matches!(stmt.kind, StmtKind::Fn { .. } | StmtKind::Group { .. }) {
+        if !matches!(stmt.kind, StmtKind::Fn { .. } | StmtKind::Group { .. } | StmtKind::External { .. } | StmtKind::Link(_) | StmtKind::Use(_)) {
             em.emit_stmt(stmt);
         }
     }
     if !em.terminated { em.body.push("  ret i32 0".to_string()); }
 
     let mut out = String::new();
+    let mut declared: HashSet<String> = HashSet::new();
     let _ = writeln!(out, "; ModuleID = \"i_lang_module\"");
-    let _ = writeln!(out, "; Generated by I v0.3 compiler (opaque pointers enabled)");
+    let _ = writeln!(out, "; Generated by I v0.4 compiler (opaque pointers enabled)");
     let _ = writeln!(out, "; Compile with: clang -O3 output.ll -o program");
     let _ = writeln!(out);
-    let _ = writeln!(out, "declare i32 @printf(ptr, ...)");
-    if em.uses_malloc {
+    if declared.insert("printf".to_string()) {
+        let _ = writeln!(out, "declare i32 @printf(ptr, ...)");
+    }
+    if em.uses_malloc && declared.insert("malloc".to_string()) {
         let _ = writeln!(out, "declare ptr @malloc(i64)");
     }
-    if em.uses_list {
+    if em.uses_list && declared.insert("realloc".to_string()) {
         let _ = writeln!(out, "declare ptr @realloc(ptr, i64)");
     }
     if em.uses_memory {
-        let _ = writeln!(out, "declare ptr @calloc(i64, i64)");
-        let _ = writeln!(out, "declare void @free(ptr)");
+        if declared.insert("calloc".to_string()) {
+            let _ = writeln!(out, "declare ptr @calloc(i64, i64)");
+        }
+        if declared.insert("free".to_string()) {
+            let _ = writeln!(out, "declare void @free(ptr)");
+        }
     }
     if em.uses_ask {
         let _ = writeln!(out, "@stdin = external global ptr");
-        let _ = writeln!(out, "declare ptr @fgets(ptr, i32, ptr)");
-        let _ = writeln!(out, "declare i32 @fflush(ptr)");
-        let _ = writeln!(out, "declare i64 @strlen(ptr)");
+        if declared.insert("fgets".to_string()) {
+            let _ = writeln!(out, "declare ptr @fgets(ptr, i32, ptr)");
+        }
+        if declared.insert("fflush".to_string()) {
+            let _ = writeln!(out, "declare i32 @fflush(ptr)");
+        }
+        if declared.insert("strlen".to_string()) {
+            let _ = writeln!(out, "declare i64 @strlen(ptr)");
+        }
     }
     if em.uses_file_io {
-        let _ = writeln!(out, "declare ptr @fopen(ptr, ptr)");
-        let _ = writeln!(out, "declare i32 @fputs(ptr, ptr)");
-        let _ = writeln!(out, "declare i32 @fseek(ptr, i64, i32)");
-        let _ = writeln!(out, "declare i64 @ftell(ptr)");
-        let _ = writeln!(out, "declare i64 @fread(ptr, i64, i64, ptr)");
-        let _ = writeln!(out, "declare i32 @fclose(ptr)");
-        let _ = writeln!(out, "declare void @exit(i32)");
+        if declared.insert("fopen".to_string()) {
+            let _ = writeln!(out, "declare ptr @fopen(ptr, ptr)");
+        }
+        if declared.insert("fputs".to_string()) {
+            let _ = writeln!(out, "declare i32 @fputs(ptr, ptr)");
+        }
+        if declared.insert("fseek".to_string()) {
+            let _ = writeln!(out, "declare i32 @fseek(ptr, i64, i32)");
+        }
+        if declared.insert("ftell".to_string()) {
+            let _ = writeln!(out, "declare i64 @ftell(ptr)");
+        }
+        if declared.insert("fread".to_string()) {
+            let _ = writeln!(out, "declare i64 @fread(ptr, i64, i64, ptr)");
+        }
+        if declared.insert("fclose".to_string()) {
+            let _ = writeln!(out, "declare i32 @fclose(ptr)");
+        }
+        if declared.insert("exit".to_string()) {
+            let _ = writeln!(out, "declare void @exit(i32)");
+        }
+    }
+    for (name, ptypes, ret_ty) in external_decls {
+        if declared.insert(name.clone()) {
+            let args_sig = ptypes.iter().map(|t| t.llvm_name()).collect::<Vec<_>>().join(", ");
+            let _ = writeln!(out, "declare {} @{name}({args_sig})", ret_ty.llvm_name());
+        }
     }
     let _ = writeln!(out);
     if em.uses_list {

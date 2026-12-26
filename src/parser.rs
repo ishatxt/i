@@ -47,6 +47,15 @@ impl<'a> Parser<'a> {
     fn parse_type(&mut self) -> Option<Type> {
         let tok = self.peek(0).clone();
         match tok.kind {
+            TokenKind::Type if tok.lexeme == "ptr" => {
+                self.advance();
+                if self.match_kind(&TokenKind::Of) {
+                    let inner = self.parse_type()?;
+                    Some(Type::Ptr(Box::new(inner)))
+                } else {
+                    Some(Type::RawPtr)
+                }
+            }
             TokenKind::Type => {
                 self.advance();
                 Type::from_name(&tok.lexeme)
@@ -112,6 +121,13 @@ impl<'a> Parser<'a> {
                 self.match_kind(&TokenKind::Newline);
                 Some(Stmt { kind: StmtKind::Use(path_tok.lexeme), line: tok.line, col: tok.col })
             }
+            TokenKind::Link => {
+                self.advance();
+                let lib_tok = self.expect(TokenKind::Str, "expected library name string after 'link'")?;
+                self.match_kind(&TokenKind::Newline);
+                Some(Stmt { kind: StmtKind::Link(lib_tok.lexeme), line: tok.line, col: tok.col })
+            }
+            TokenKind::External => self.parse_external(),
             TokenKind::Return => {
                 self.advance();
                 if matches!(self.peek(0).kind, TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof) {
@@ -177,6 +193,11 @@ impl<'a> Parser<'a> {
                             line: lhs.line,
                             col: lhs.col,
                         }),
+                        ExprKind::ValueAt(ptr_expr) => Some(Stmt {
+                            kind: StmtKind::Assign { target: AssignTarget::ValueAt(*ptr_expr), op: op.to_string(), value },
+                            line: lhs.line,
+                            col: lhs.col,
+                        }),
                         _ => {
                             self.diags.push(Diagnostic::error(lhs.line, lhs.col, "invalid assignment target"));
                             None
@@ -235,9 +256,7 @@ impl<'a> Parser<'a> {
         Some(Stmt { kind: StmtKind::Repeat { variable: var.lexeme, iterable, body }, line: kw.line, col: kw.col })
     }
 
-    fn parse_fn(&mut self) -> Option<Stmt> {
-        let def = self.advance();
-        let name = self.expect(TokenKind::Ident, "expected function name")?;
+    fn parse_params(&mut self) -> Option<Vec<Param>> {
         self.expect(TokenKind::LParen, "expected '('")?;
         let mut params = Vec::new();
         if !matches!(self.peek(0).kind, TokenKind::RParen) {
@@ -252,6 +271,27 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RParen, "expected ')'")?;
+        Some(params)
+    }
+
+    fn parse_external(&mut self) -> Option<Stmt> {
+        let kw = self.advance();
+        self.expect(TokenKind::To, "expected 'to' after 'external'")?;
+        let name = self.expect(TokenKind::Ident, "expected external function name")?;
+        let params = self.parse_params()?;
+        let return_type = if self.match_kind(&TokenKind::Arrow) {
+            self.parse_type().unwrap_or(Type::Void)
+        } else {
+            Type::Void
+        };
+        self.match_kind(&TokenKind::Newline);
+        Some(Stmt { kind: StmtKind::External { name: name.lexeme, params, return_type }, line: kw.line, col: kw.col })
+    }
+
+    fn parse_fn(&mut self) -> Option<Stmt> {
+        let def = self.advance();
+        let name = self.expect(TokenKind::Ident, "expected function name")?;
+        let params = self.parse_params()?;
         let return_type = if self.match_kind(&TokenKind::Arrow) {
             self.parse_type().unwrap_or(Type::Void)
         } else {
@@ -391,6 +431,10 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Some(Expr { kind: ExprKind::Bool(tok.lexeme == "true"), line: tok.line, col: tok.col })
             }
+            TokenKind::Null => {
+                self.advance();
+                Some(Expr { kind: ExprKind::Null, line: tok.line, col: tok.col })
+            }
             TokenKind::Str => {
                 self.advance();
                 Some(Expr { kind: ExprKind::Str(tok.lexeme), line: tok.line, col: tok.col })
@@ -453,6 +497,18 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let prompt = self.parse_expr()?;
                 Some(Expr { kind: ExprKind::Ask(Box::new(prompt)), line: tok.line, col: tok.col })
+            }
+            TokenKind::Address => {
+                self.advance();
+                self.expect(TokenKind::Of, "expected 'of' after 'address'")?;
+                let target = self.parse_postfix()?;
+                Some(Expr { kind: ExprKind::AddressOf(Box::new(target)), line: tok.line, col: tok.col })
+            }
+            TokenKind::Value => {
+                self.advance();
+                self.expect(TokenKind::At, "expected 'at' after 'value'")?;
+                let ptr_expr = self.parse_postfix()?;
+                Some(Expr { kind: ExprKind::ValueAt(Box::new(ptr_expr)), line: tok.line, col: tok.col })
             }
             TokenKind::LParen => {
                 self.advance();
