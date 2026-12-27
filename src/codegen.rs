@@ -1,450 +1,78 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write;
-use crate::ast::{AssignTarget, Diagnostic, Expr, ExprKind, GroupField, InterpPart, Program, Stmt, StmtKind, Type};
+use crate::ast::{
+    AssignOp, AssignTarget, BinaryOp, Expr, ExprKind, GroupField, InterpPart, Program, RepeatKind,
+    Stmt, StmtKind, Type, UnaryOp,
+};
+use crate::stdlib::{lookup_builtin, printf_spec, BuiltinKind, RuntimeDecls};
+use crate::typecheck::promote_numeric;
 
-struct FnSig {
-    params: Vec<Type>,
-    return_type: Type,
-}
-
-fn is_assignable(target: &Type, value: &Type) -> bool {
-    if target == value { return true; }
-    if target.is_int() && value.is_int() { return true; }
-    if *target == Type::Float64 && (value.is_float() || value.is_int()) { return true; }
-    if *target == Type::Float32 && (*value == Type::Float32 || value.is_int()) { return true; }
-    if *target == Type::RawPtr && matches!(value, Type::RawPtr | Type::Ptr(_) | Type::Mem | Type::Str) { return true; }
-    if matches!(target, Type::Ptr(_)) && *value == Type::RawPtr { return true; }
-    false
-}
-
-fn promote(a: &Type, b: &Type) -> Type {
-    if *a == Type::Float64 || *b == Type::Float64 { return Type::Float64; }
-    if *a == Type::Float32 || *b == Type::Float32 { return Type::Float32; }
-    if *a == Type::Int64 || *b == Type::Int64 { return Type::Int64; }
-    Type::Int32
-}
-
-struct Checker {
-    fns: HashMap<String, FnSig>,
-    groups: HashMap<String, Vec<GroupField>>,
-    scopes: Vec<HashMap<String, Type>>,
-    current_ret: Type,
-    in_fn: bool,
-    diags: Vec<Diagnostic>,
-}
-
-impl Checker {
-    fn lookup(&self, name: &str) -> Option<Type> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(t) = scope.get(name) {
-                return Some(t.clone());
-            }
-        }
-        None
-    }
-
-    fn check_expr(&mut self, expr: &Expr) -> Type {
-        match &expr.kind {
-            ExprKind::Int(_) => Type::Int64,
-            ExprKind::Float(_) => Type::Float64,
-            ExprKind::Bool(_) => Type::Bool,
-            ExprKind::Null => Type::RawPtr,
-            ExprKind::Str(_) => Type::Str,
-            ExprKind::Interp(parts) => {
-                for part in parts {
-                    if let InterpPart::Expr(e) = part { self.check_expr(e); }
-                }
-                Type::Str
-            }
-            ExprKind::List(items) => {
-                if items.is_empty() {
-                    return Type::List(Box::new(Type::Int64));
-                }
-                let mut elem = self.check_expr(&items[0]);
-                for item in &items[1..] {
-                    let it = self.check_expr(item);
-                    if elem.is_numeric() && it.is_numeric() {
-                        elem = promote(&elem, &it);
-                    } else if elem != it {
-                        self.diags.push(Diagnostic::error(
-                            item.line,
-                            item.col,
-                            format!("list element mismatch: expected {}, got {}", elem.display_name(), it.display_name()),
-                        ));
-                    }
-                }
-                Type::List(Box::new(elem))
-            }
-            ExprKind::Index { target, index } => {
-                let tt = self.check_expr(target);
-                let it = self.check_expr(index);
-                if !it.is_int() {
-                    self.diags.push(Diagnostic::error(index.line, index.col, "index must be an integer"));
-                }
-                match tt {
-                    Type::Mem | Type::RawPtr => Type::Int64,
-                    Type::List(elem) | Type::Ptr(elem) => *elem,
-                    other => {
-                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("cannot index type {}", other.display_name())));
-                        Type::Int64
-                    }
-                }
-            }
-            ExprKind::Field { target, field } => {
-                let tt = self.check_expr(target);
-                match tt {
-                    Type::List(_) if field == "len" => Type::Int64,
-                    Type::Group(name) => {
-                        let found = self.groups.get(&name).and_then(|fs| fs.iter().find(|f| &f.name == field)).map(|f| f.ty.clone());
-                        match found {
-                            Some(t) => t,
-                            None => {
-                                self.diags.push(Diagnostic::error(expr.line, expr.col, format!("group '{name}' has no field '{field}'")));
-                                Type::Int64
-                            }
-                        }
-                    }
-                    other => {
-                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("type {} has no field '{field}'", other.display_name())));
-                        Type::Int64
-                    }
-                }
-            }
-            ExprKind::Method { target, name, args } => {
-                let tt = self.check_expr(target);
-                if let Type::List(elem) = tt {
-                    if name == "add" && args.len() == 1 {
-                        let at = self.check_expr(&args[0]);
-                        if !is_assignable(&elem, &at) {
-                            self.diags.push(Diagnostic::error(args[0].line, args[0].col, format!("cannot add {} to list<{}>", at.display_name(), elem.display_name())));
-                        }
-                        return Type::Void;
-                    }
-                }
-                self.diags.push(Diagnostic::error(expr.line, expr.col, format!("unknown method '{name}()'")));
-                Type::Void
-            }
-            ExprKind::Ident(name) => match self.lookup(name) {
-                Some(t) => t,
-                None => {
-                    self.diags.push(Diagnostic::error(expr.line, expr.col, format!("undefined variable '{name}'")));
-                    Type::Int64
-                }
-            },
-            ExprKind::Unary { op, operand } => {
-                let t = self.check_expr(operand);
-                if op == "-" { t } else { Type::Bool }
-            }
-            ExprKind::Binary { op, left, right } => {
-                let lt = self.check_expr(left);
-                let rt = self.check_expr(right);
-                match op.as_str() {
-                    "and" | "or" | "==" | "!=" | "<" | "<=" | ">" | ">=" => Type::Bool,
-                    _ if lt.is_numeric() && rt.is_numeric() => promote(&lt, &rt),
-                    _ => {
-                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("operator '{op}' does not support {} and {}", lt.display_name(), rt.display_name())));
-                        Type::Int64
-                    }
-                }
-            }
-            ExprKind::Call { callee, args } => {
-                if let Some(fields) = self.groups.get(callee).cloned() {
-                    if fields.len() != args.len() {
-                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("group '{callee}' expects {} field(s), got {}", fields.len(), args.len())));
-                    }
-                    for (idx, arg) in args.iter().enumerate() {
-                        let got = self.check_expr(&arg.value);
-                        let expected = match &arg.name {
-                            Some(n) => fields.iter().find(|f| &f.name == n),
-                            None => fields.get(idx),
-                        };
-                        match expected {
-                            Some(f) if is_assignable(&f.ty, &got) => {}
-                            Some(f) => self.diags.push(Diagnostic::error(arg.value.line, arg.value.col, format!("field '{}' expects {}, got {}", f.name, f.ty.display_name(), got.display_name()))),
-                            None => self.diags.push(Diagnostic::error(arg.value.line, arg.value.col, format!("unknown field in group '{callee}'"))),
-                        }
-                    }
-                    return Type::Group(callee.clone());
-                }
-                if callee == "write_file" {
-                    if args.len() != 2 {
-                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("write_file() expects 2 arguments (path, text), got {}", args.len())));
-                    }
-                    for (idx, arg) in args.iter().enumerate() {
-                        let got = self.check_expr(&arg.value);
-                        if got != Type::Str {
-                            let label = if idx == 0 { "path" } else { "text" };
-                            self.diags.push(Diagnostic::error(arg.value.line, arg.value.col, format!("write_file() {label} must be str, got {}", got.display_name())));
-                        }
-                    }
-                    return Type::Void;
-                }
-                if callee == "read_file" {
-                    if args.len() != 1 {
-                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("read_file() expects 1 argument (path), got {}", args.len())));
-                    }
-                    if let Some(arg) = args.first() {
-                        let got = self.check_expr(&arg.value);
-                        if got != Type::Str {
-                            self.diags.push(Diagnostic::error(arg.value.line, arg.value.col, format!("read_file() path must be str, got {}", got.display_name())));
-                        }
-                    }
-                    return Type::Str;
-                }
-                let sig = self.fns.get(callee).map(|s| (s.params.clone(), s.return_type.clone()));
-                match sig {
-                    Some((params, ret)) => {
-                        if params.len() != args.len() {
-                            self.diags.push(Diagnostic::error(expr.line, expr.col, format!("function '{callee}' expects {} argument(s), got {}", params.len(), args.len())));
-                        }
-                        for (arg, expected) in args.iter().zip(params.iter()) {
-                            let got = self.check_expr(&arg.value);
-                            if !is_assignable(expected, &got) {
-                                self.diags.push(Diagnostic::error(arg.value.line, arg.value.col, format!("argument mismatch: expected {}, got {}", expected.display_name(), got.display_name())));
-                            }
-                        }
-                        ret
-                    }
-                    None => {
-                        self.diags.push(Diagnostic::error(expr.line, expr.col, format!("unknown function or group '{callee}'")));
-                        Type::Int64
-                    }
-                }
-            }
-            ExprKind::Ask(prompt) => {
-                self.check_expr(prompt);
-                Type::Str
-            }
-            ExprKind::AddressOf(target) => {
-                let inner = self.check_expr(target);
-                if !matches!(target.kind, ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::ValueAt(_)) {
-                    self.diags.push(Diagnostic::error(target.line, target.col, "cannot take address of a temporary value"));
-                    return Type::RawPtr;
-                }
-                if inner == Type::Mem {
-                    Type::RawPtr
-                } else {
-                    Type::Ptr(Box::new(inner))
-                }
-            }
-            ExprKind::ValueAt(ptr_expr) => {
-                let pt = self.check_expr(ptr_expr);
-                match pt {
-                    Type::Ptr(inner) => *inner,
-                    Type::RawPtr | Type::Mem => Type::Int64,
-                    other => {
-                        self.diags.push(Diagnostic::error(ptr_expr.line, ptr_expr.col, format!("cannot read 'value at' non-pointer type {}", other.display_name())));
-                        Type::Int64
-                    }
-                }
-            }
-        }
-    }
-
-    fn check_stmt(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
-            StmtKind::Group { .. } | StmtKind::Use(_) | StmtKind::Link(_) | StmtKind::External { .. } => {}
-            StmtKind::Var { name, annotation, value } => {
-                let got = self.check_expr(value);
-                if let Some(target) = annotation {
-                    if !is_assignable(target, &got) {
-                        self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("cannot assign {} to '{name}' declared as {}", got.display_name(), target.display_name())));
-                    }
-                    self.scopes.last_mut().unwrap().insert(name.clone(), target.clone());
-                } else if let Some(existing) = self.lookup(name) {
-                    if !is_assignable(&existing, &got) {
-                        self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("cannot reassign '{name}' ({}) with {}", existing.display_name(), got.display_name())));
-                    }
-                } else {
-                    self.scopes.last_mut().unwrap().insert(name.clone(), got);
-                }
-            }
-            StmtKind::Assign { target, op, value } => {
-                let rhs = self.check_expr(value);
-                let target_ty = match target {
-                    AssignTarget::Ident(name) => self.lookup(name).unwrap_or(Type::Int64),
-                    AssignTarget::Field { target, field } => {
-                        let ot = self.check_expr(target);
-                        if let Type::Group(gname) = ot {
-                            self.groups.get(&gname).and_then(|fs| fs.iter().find(|f| &f.name == field)).map(|f| f.ty.clone()).unwrap_or(Type::Int64)
-                        } else {
-                            self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("cannot assign field '{field}' on {}", ot.display_name())));
-                            Type::Int64
-                        }
-                    }
-                    AssignTarget::Index { target, index } => {
-                        let ot = self.check_expr(target);
-                        self.check_expr(index);
-                        match ot {
-                            Type::Mem | Type::RawPtr => Type::Int64,
-                            Type::List(elem) | Type::Ptr(elem) => *elem,
-                            _ => Type::Int64,
-                        }
-                    }
-                    AssignTarget::ValueAt(ptr_expr) => {
-                        let pt = self.check_expr(ptr_expr);
-                        match pt {
-                            Type::Ptr(inner) => *inner,
-                            Type::RawPtr | Type::Mem => Type::Int64,
-                            other => {
-                                self.diags.push(Diagnostic::error(ptr_expr.line, ptr_expr.col, format!("cannot assign 'value at' non-pointer type {}", other.display_name())));
-                                Type::Int64
-                            }
-                        }
-                    }
-                };
-                if op != "=" && (!target_ty.is_numeric() || !rhs.is_numeric()) {
-                    self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("compound operator '{op}' requires numeric types")));
-                } else if !is_assignable(&target_ty, &rhs) {
-                    self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("cannot assign {} to {}", rhs.display_name(), target_ty.display_name())));
-                }
-            }
-            StmtKind::Memory { size, name, body } => {
-                let st = self.check_expr(size);
-                if !st.is_int() {
-                    self.diags.push(Diagnostic::error(size.line, size.col, "memory size must be an integer"));
-                }
-                let mut scope = HashMap::new();
-                scope.insert(name.clone(), Type::Mem);
-                self.scopes.push(scope);
-                for s in body { self.check_stmt(s); }
-                self.scopes.pop();
-            }
-            StmtKind::Repeat { variable, iterable, body } => {
-                let it = self.check_expr(iterable);
-                let elem = match it {
-                    Type::List(e) => *e,
-                    other => {
-                        self.diags.push(Diagnostic::error(iterable.line, iterable.col, format!("repeat requires a list, got {}", other.display_name())));
-                        Type::Int64
-                    }
-                };
-                let mut scope = HashMap::new();
-                scope.insert(variable.clone(), elem);
-                self.scopes.push(scope);
-                for s in body { self.check_stmt(s); }
-                self.scopes.pop();
-            }
-            StmtKind::Say(e) | StmtKind::Expr(e) => { self.check_expr(e); }
-            StmtKind::Return(opt) => match opt {
-                None if self.current_ret != Type::Void => self.diags.push(Diagnostic::error(stmt.line, stmt.col, "missing return value")),
-                Some(e) if self.in_fn => {
-                    let got = self.check_expr(e);
-                    if !is_assignable(&self.current_ret, &got) {
-                        self.diags.push(Diagnostic::error(stmt.line, stmt.col, format!("return mismatch: expected {}, got {}", self.current_ret.display_name(), got.display_name())));
-                    }
-                }
-                _ => {}
-            },
-            StmtKind::Fn { params, return_type, body, .. } => {
-                let prev_ret = self.current_ret.clone();
-                let prev_fn = self.in_fn;
-                self.current_ret = return_type.clone();
-                self.in_fn = true;
-                let mut scope = HashMap::new();
-                for p in params { scope.insert(p.name.clone(), p.ty.clone()); }
-                self.scopes.push(scope);
-                for s in body { self.check_stmt(s); }
-                self.scopes.pop();
-                self.current_ret = prev_ret;
-                self.in_fn = prev_fn;
-            }
-            StmtKind::If { condition, then_body, elifs, else_body } => {
-                self.check_expr(condition);
-                for s in then_body { self.check_stmt(s); }
-                for (c, b) in elifs {
-                    self.check_expr(c);
-                    for s in b { self.check_stmt(s); }
-                }
-                for s in else_body { self.check_stmt(s); }
-            }
-            StmtKind::While { condition, body } => {
-                self.check_expr(condition);
-                for s in body { self.check_stmt(s); }
-            }
-            StmtKind::For { variable, start, end, body, .. } => {
-                self.check_expr(start);
-                self.check_expr(end);
-                let mut scope = HashMap::new();
-                scope.insert(variable.clone(), Type::Int64);
-                self.scopes.push(scope);
-                for s in body { self.check_stmt(s); }
-                self.scopes.pop();
-            }
-        }
-    }
-}
-
-pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
-    let mut checker = Checker {
-        fns: HashMap::new(),
-        groups: HashMap::new(),
-        scopes: vec![HashMap::new()],
-        current_ret: Type::Void,
-        in_fn: false,
-        diags: Vec::new(),
-    };
-
-    for stmt in &program.statements {
-        match &stmt.kind {
-            StmtKind::Group { name, fields } => { checker.groups.insert(name.clone(), fields.clone()); }
-            StmtKind::Fn { name, params, return_type, .. }
-            | StmtKind::External { name, params, return_type } => {
-                checker.fns.insert(name.clone(), FnSig { params: params.iter().map(|p| p.ty.clone()).collect(), return_type: return_type.clone() });
-            }
-            _ => {}
-        }
-    }
-
-    for stmt in &program.statements { checker.check_stmt(stmt); }
-    if checker.diags.is_empty() { Ok(()) } else { Err(checker.diags) }
-}
-
+#[derive(Clone)]
 struct Slot {
     ptr: String,
     ty: Type,
 }
 
+#[derive(Clone)]
+struct MemGuard {
+    ptr_reg: String,
+    loop_depth: usize,
+}
+
+#[derive(Clone)]
+struct LoopTarget {
+    cond_lbl: String,
+    end_lbl: String,
+    depth: usize,
+}
+
 struct Emitter {
-    type_defs: Vec<String>,
+    reg_id: usize,
+    lbl_id: usize,
+    str_id: usize,
     globals: Vec<String>,
+    global_consts: HashMap<String, (String, Type)>,
     functions: Vec<String>,
+    entry_allocas: Vec<String>,
     body: Vec<String>,
+    terminated: bool,
     scopes: Vec<HashMap<String, Slot>>,
-    mem_cleanup: Vec<String>,
+    mem_stack: Vec<MemGuard>,
+    loop_stack: Vec<LoopTarget>,
     groups: HashMap<String, Vec<GroupField>>,
     fn_sigs: HashMap<String, (Vec<Type>, Type)>,
     current_ret: Type,
     in_main: bool,
-    str_id: usize,
-    reg_id: usize,
-    lbl_id: usize,
-    terminated: bool,
+    decls: RuntimeDecls,
     uses_list: bool,
-    uses_malloc: bool,
-    uses_memory: bool,
-    uses_ask: bool,
-    uses_file_io: bool,
-}
-
-fn escape_llvm(s: &str) -> (String, usize) {
-    let mut out = String::new();
-    let mut len = 0;
-    for b in s.bytes() {
-        match b {
-            b'\n' => { out.push_str("\\0A"); len += 1; }
-            b'\t' => { out.push_str("\\09"); len += 1; }
-            b'"'  => { out.push_str("\\22"); len += 1; }
-            b'\\' => { out.push_str("\\5C"); len += 1; }
-            32..=126 => { out.push(b as char); len += 1; }
-            other => { let _ = write!(out, "\\{other:02X}"); len += 1; }
-        }
-    }
-    out.push_str("\\00");
-    (out, len + 1)
+    str_cache: HashMap<String, (String, usize)>,
 }
 
 impl Emitter {
+    fn new() -> Self {
+        Self {
+            reg_id: 0,
+            lbl_id: 0,
+            str_id: 0,
+            globals: Vec::new(),
+            global_consts: HashMap::new(),
+            functions: Vec::new(),
+            entry_allocas: Vec::new(),
+            body: Vec::new(),
+            terminated: false,
+            scopes: vec![HashMap::new()],
+            mem_stack: Vec::new(),
+            loop_stack: Vec::new(),
+            groups: HashMap::new(),
+            fn_sigs: HashMap::new(),
+            current_ret: Type::Int32,
+            in_main: true,
+            decls: RuntimeDecls::new(),
+            uses_list: false,
+            str_cache: HashMap::new(),
+        }
+    }
+
     fn next_reg(&mut self) -> String {
         let r = format!("%t{}", self.reg_id);
         self.reg_id += 1;
@@ -457,143 +85,585 @@ impl Emitter {
         l
     }
 
-    fn intern(&mut self, text: &str, prefix: &str) -> String {
-        let name = format!("@{prefix}.{}", self.str_id);
-        self.str_id += 1;
-        let (escaped, len) = escape_llvm(text);
-        self.globals.push(format!("{name} = private unnamed_addr constant [{len} x i8] c\"{escaped}\", align 1"));
-        name
-    }
-
-    fn lookup(&self, name: &str) -> Option<(String, Type)> {
-        for s in self.scopes.iter().rev() {
-            if let Some(slot) = s.get(name) {
-                return Some((slot.ptr.clone(), slot.ty.clone()));
-            }
-        }
-        None
-    }
-
-    fn coerce(&mut self, reg: String, from: &Type, to: &Type) -> String {
-        if from == to { return reg; }
+    /// Emits an `alloca` strictly inside the function's `entry:` block so loops never grow the stack.
+    fn alloc_entry(&mut self, llvm_ty: &str) -> String {
         let r = self.next_reg();
-        let line = match (from, to) {
-            (Type::Int64, Type::Int32) => format!("{r} = trunc i64 {reg} to i32"),
-            (Type::Int32, Type::Int64) => format!("{r} = sext i32 {reg} to i64"),
-            (f, t) if f.is_int() && t.is_float() => format!("{r} = sitofp {} {reg} to {}", f.llvm_name(), t.llvm_name()),
-            (Type::Float64, Type::Float32) => format!("{r} = fptrunc double {reg} to float"),
-            (Type::Float32, Type::Float64) => format!("{r} = fpext float {reg} to double"),
-            _ => return reg,
-        };
-        self.body.push(format!("  {line}"));
+        self.entry_allocas.push(format!("  {r} = alloca {llvm_ty}"));
         r
     }
 
-    fn emit_list_add(&mut self, list_ptr: &str, elem_ty: &Type, val_reg: String, val_ty: &Type) {
-        self.uses_list = true;
-        self.uses_malloc = true;
-        let elem_llvm = elem_ty.llvm_name();
-        let elem_size = elem_ty.byte_size();
-        let cv = self.coerce(val_reg, val_ty, elem_ty);
+    fn emit(&mut self, line: impl Into<String>) {
+        if !self.terminated {
+            self.body.push(format!("  {}", line.into()));
+        }
+    }
 
+    fn start_block(&mut self, label: &str) {
+        self.body.push(format!("{label}:"));
+        self.terminated = false;
+    }
+
+    fn emit_br(&mut self, label: &str) {
+        if !self.terminated {
+            self.body.push(format!("  br label %{label}"));
+            self.terminated = true;
+        }
+    }
+
+    fn emit_cond_br(&mut self, cond: &str, t_lbl: &str, f_lbl: &str) {
+        if !self.terminated {
+            self.body.push(format!("  br i1 {cond}, label %{t_lbl}, label %{f_lbl}"));
+            self.terminated = true;
+        }
+    }
+
+    fn emit_ret(&mut self, line: String) {
+        if !self.terminated {
+            self.body.push(format!("  {line}"));
+            self.terminated = true;
+        }
+    }
+
+    fn intern_str(&mut self, s: &str) -> (String, usize) {
+        if let Some(existing) = self.str_cache.get(s) {
+            return existing.clone();
+        }
+        let name = format!("@.str.{}", self.str_id);
+        self.str_id += 1;
+        let mut escaped = String::new();
+        for &b in s.as_bytes() {
+            if b == b'\\' || b == b'"' || b < 0x20 || b >= 0x7f {
+                let _ = write!(escaped, "\\{b:02X}");
+            } else {
+                escaped.push(b as char);
+            }
+        }
+        escaped.push_str("\\00");
+        let len = s.as_bytes().len() + 1;
+        self.globals.push(format!(
+            "{name} = private unnamed_addr constant [{len} x i8] c\"{escaped}\""
+        ));
+        self.str_cache.insert(s.to_string(), (name.clone(), len));
+        (name, len)
+    }
+
+    fn str_ptr(&mut self, s: &str) -> String {
+        let (name, len) = self.intern_str(s);
+        let r = self.next_reg();
+        self.emit(format!(
+            "{r} = getelementptr inbounds [{len} x i8], ptr {name}, i64 0, i64 0"
+        ));
+        r
+    }
+
+    fn lookup(&self, name: &str) -> Option<Slot> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(slot) = scope.get(name) {
+                return Some(slot.clone());
+            }
+        }
+        self.global_consts.get(name).map(|(g, ty)| Slot {
+            ptr: g.clone(),
+            ty: ty.clone(),
+        })
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
+    }
+
+    fn free_mem_from_depth(&mut self, min_loop_depth: usize) {
+        let guards: Vec<String> = self
+            .mem_stack
+            .iter()
+            .rev()
+            .filter(|g| g.loop_depth >= min_loop_depth)
+            .map(|g| g.ptr_reg.clone())
+            .collect();
+        if !guards.is_empty() {
+            self.decls.declare_free();
+            for p in guards {
+                self.emit(format!("call void @free(ptr {p})"));
+            }
+        }
+    }
+
+    fn coerce(&mut self, reg: String, from: &Type, to: &Type) -> String {
+        if from == to {
+            return reg;
+        }
+        if *from == Type::Void || *to == Type::Void {
+            return reg;
+        }
+        if from.is_pointer_like() && to.is_pointer_like() {
+            return reg;
+        }
+        let r = self.next_reg();
+        let inst = match (from, to) {
+            (f, t) if f.is_int() && t.is_int() => {
+                if f.bit_width() > t.bit_width() {
+                    format!("{r} = trunc {} {reg} to {}", f.llvm_name(), t.llvm_name())
+                } else if f.bit_width() < t.bit_width() {
+                    let op = if f.is_unsigned_int() { "zext" } else { "sext" };
+                    format!("{r} = {op} {} {reg} to {}", f.llvm_name(), t.llvm_name())
+                } else {
+                    return reg;
+                }
+            }
+            (f, t) if f.is_signed_int() && t.is_float() => {
+                format!("{r} = sitofp {} {reg} to {}", f.llvm_name(), t.llvm_name())
+            }
+            (f, t) if f.is_unsigned_int() && t.is_float() => {
+                format!("{r} = uitofp {} {reg} to {}", f.llvm_name(), t.llvm_name())
+            }
+            (f, t) if f.is_float() && t.is_signed_int() => {
+                format!("{r} = fptosi {} {reg} to {}", f.llvm_name(), t.llvm_name())
+            }
+            (f, t) if f.is_float() && t.is_unsigned_int() => {
+                format!("{r} = fptoui {} {reg} to {}", f.llvm_name(), t.llvm_name())
+            }
+            (Type::Float64, Type::Float32) => format!("{r} = fptrunc double {reg} to float"),
+            (Type::Float32, Type::Float64) => format!("{r} = fpext float {reg} to double"),
+            (Type::Bool, t) if t.is_int() => format!("{r} = zext i1 {reg} to {}", t.llvm_name()),
+            (f, Type::Bool) if f.is_int() => format!("{r} = icmp ne {} {reg}, 0", f.llvm_name()),
+            (f, t) if f.is_int() && t.is_pointer_like() => {
+                format!("{r} = inttoptr {} {reg} to ptr", f.llvm_name())
+            }
+            (f, t) if f.is_pointer_like() && t.is_int() => {
+                format!("{r} = ptrtoint ptr {reg} to {}", t.llvm_name())
+            }
+            _ => return reg,
+        };
+        self.emit(inst);
+        r
+    }
+
+    fn zero_value(ty: &Type) -> &'static str {
+        match ty {
+            Type::Float32 | Type::Float64 => "0.0",
+            Type::Bool => "false",
+            Type::Str | Type::RawPtr | Type::Ptr(_) | Type::Mem => "null",
+            Type::List(_) | Type::Group(_) => "zeroinitializer",
+            _ => "0",
+        }
+    }
+
+    fn emit_print_value(&mut self, val: String, ty: &Type, newline: bool) {
+        self.decls.declare_printf();
+        let suffix = if newline { "\n" } else { "" };
+        match ty {
+            Type::Bool => {
+                let t_str = self.str_ptr(&format!("true{suffix}"));
+                let f_str = self.str_ptr(&format!("false{suffix}"));
+                let sel = self.next_reg();
+                self.emit(format!("{sel} = select i1 {val}, ptr {t_str}, ptr {f_str}"));
+                let fmt = self.str_ptr("%s");
+                let c = self.next_reg();
+                self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt}, ptr {sel})"));
+            }
+            Type::Int8 | Type::Int16 => {
+                let ext = self.next_reg();
+                self.emit(format!("{ext} = sext {} {val} to i32", ty.llvm_name()));
+                let fmt = self.str_ptr(&format!("%d{suffix}"));
+                let c = self.next_reg();
+                self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt}, i32 {ext})"));
+            }
+            Type::UInt8 => {
+                let ext = self.next_reg();
+                self.emit(format!("{ext} = zext i8 {val} to i32"));
+                let fmt = self.str_ptr(&format!("%u{suffix}"));
+                let c = self.next_reg();
+                self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt}, i32 {ext})"));
+            }
+            Type::Float32 => {
+                let ext = self.next_reg();
+                self.emit(format!("{ext} = fpext float {val} to double"));
+                let fmt = self.str_ptr(&format!("%g{suffix}"));
+                let c = self.next_reg();
+                self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt}, double {ext})"));
+            }
+            Type::Str => {
+                let fmt = self.str_ptr(&format!("%s{suffix}"));
+                let c = self.next_reg();
+                self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt}, ptr {val})"));
+            }
+            _ => {
+                let spec = printf_spec(ty);
+                let fmt = self.str_ptr(&format!("{spec}{suffix}"));
+                let c = self.next_reg();
+                self.emit(format!(
+                    "{c} = call i32 (ptr, ...) @printf(ptr {fmt}, {} {val})",
+                    ty.llvm_name()
+                ));
+            }
+        }
+    }
+
+    fn emit_say(&mut self, expr: &Expr) {
+        if let ExprKind::Interp(parts) = &expr.kind {
+            for part in parts {
+                match part {
+                    InterpPart::Text(t) => {
+                        if !t.is_empty() {
+                            let p = self.str_ptr(t);
+                            self.emit_print_value(p, &Type::Str, false);
+                        }
+                    }
+                    InterpPart::Expr(e) => {
+                        let (v, t) = self.emit_expr(e);
+                        self.emit_print_value(v, &t, false);
+                    }
+                }
+            }
+            let nl = self.str_ptr("\n");
+            self.emit_print_value(nl, &Type::Str, false);
+        } else {
+            let (v, t) = self.emit_expr(expr);
+            self.emit_print_value(v, &t, true);
+        }
+    }
+
+    fn emit_str_concat(&mut self, left: String, right: String) -> String {
+        self.decls.declare_strlen();
+        self.decls.declare_malloc();
+        self.decls.declare_memcpy();
+        let la = self.next_reg();
+        let lb = self.next_reg();
+        let sum = self.next_reg();
+        let total = self.next_reg();
+        let buf = self.next_reg();
+        let tail = self.next_reg();
+        let end = self.next_reg();
+        self.emit(format!("{la} = call i64 @strlen(ptr {left})"));
+        self.emit(format!("{lb} = call i64 @strlen(ptr {right})"));
+        self.emit(format!("{sum} = add i64 {la}, {lb}"));
+        self.emit(format!("{total} = add i64 {sum}, 1"));
+        self.emit(format!("{buf} = call ptr @malloc(i64 {total})"));
+        self.emit(format!("call ptr @memcpy(ptr {buf}, ptr {left}, i64 {la})"));
+        self.emit(format!("{tail} = getelementptr inbounds i8, ptr {buf}, i64 {la}"));
+        self.emit(format!("call ptr @memcpy(ptr {tail}, ptr {right}, i64 {lb})"));
+        self.emit(format!("{end} = getelementptr inbounds i8, ptr {buf}, i64 {sum}"));
+        self.emit(format!("store i8 0, ptr {end}"));
+        buf
+    }
+
+    fn emit_interp_to_str(&mut self, parts: &[InterpPart]) -> String {
+        let mut acc = self.str_ptr("");
+        for part in parts {
+            let chunk = match part {
+                InterpPart::Text(t) => self.str_ptr(t),
+                InterpPart::Expr(e) => {
+                    let (v, t) = self.emit_expr(e);
+                    self.emit_to_str(v, &t)
+                }
+            };
+            acc = self.emit_str_concat(acc, chunk);
+        }
+        acc
+    }
+
+    fn emit_to_str(&mut self, val: String, ty: &Type) -> String {
+        if *ty == Type::Str {
+            return val;
+        }
+        if *ty == Type::Bool {
+            let t_s = self.str_ptr("true");
+            let f_s = self.str_ptr("false");
+            let r = self.next_reg();
+            self.emit(format!("{r} = select i1 {val}, ptr {t_s}, ptr {f_s}"));
+            return r;
+        }
+        self.decls.declare_malloc();
+        self.decls.declare_snprintf();
+        let buf = self.next_reg();
+        self.emit(format!("{buf} = call ptr @malloc(i64 64)"));
+        match ty {
+            Type::Int8 | Type::Int16 => {
+                let ext = self.next_reg();
+                self.emit(format!("{ext} = sext {} {val} to i32", ty.llvm_name()));
+                let fmt = self.str_ptr("%d");
+                let c = self.next_reg();
+                self.emit(format!("{c} = call i32 (ptr, i64, ptr, ...) @snprintf(ptr {buf}, i64 64, ptr {fmt}, i32 {ext})"));
+            }
+            Type::UInt8 => {
+                let ext = self.next_reg();
+                self.emit(format!("{ext} = zext i8 {val} to i32"));
+                let fmt = self.str_ptr("%u");
+                let c = self.next_reg();
+                self.emit(format!("{c} = call i32 (ptr, i64, ptr, ...) @snprintf(ptr {buf}, i64 64, ptr {fmt}, i32 {ext})"));
+            }
+            Type::Float32 => {
+                let ext = self.next_reg();
+                self.emit(format!("{ext} = fpext float {val} to double"));
+                let fmt = self.str_ptr("%g");
+                let c = self.next_reg();
+                self.emit(format!("{c} = call i32 (ptr, i64, ptr, ...) @snprintf(ptr {buf}, i64 64, ptr {fmt}, double {ext})"));
+            }
+            _ => {
+                let fmt = self.str_ptr(printf_spec(ty));
+                let c = self.next_reg();
+                self.emit(format!(
+                    "{c} = call i32 (ptr, i64, ptr, ...) @snprintf(ptr {buf}, i64 64, ptr {fmt}, {} {val})",
+                    ty.llvm_name()
+                ));
+            }
+        }
+        buf
+    }
+
+    /// Reads one line from stdin using portable ISO C `getchar()` (works on Linux, macOS, Windows).
+    fn emit_ask(&mut self, prompt: &Expr) -> String {
+        let (p_val, _) = self.emit_expr(prompt);
+        self.emit_print_value(p_val, &Type::Str, false);
+        self.decls.declare_fflush();
+        self.decls.declare_malloc();
+        self.decls.declare_realloc();
+        self.decls.declare_getchar();
+        let fc = self.next_reg();
+        self.emit(format!("{fc} = call i32 @fflush(ptr null)"));
+
+        let buf_slot = self.alloc_entry("ptr");
+        let len_slot = self.alloc_entry("i64");
+        let cap_slot = self.alloc_entry("i64");
+        let init_buf = self.next_reg();
+        self.emit(format!("{init_buf} = call ptr @malloc(i64 256)"));
+        self.emit(format!("store ptr {init_buf}, ptr {buf_slot}"));
+        self.emit(format!("store i64 0, ptr {len_slot}"));
+        self.emit(format!("store i64 256, ptr {cap_slot}"));
+
+        let loop_lbl = self.next_lbl("ask.loop");
+        let check_cr = self.next_lbl("ask.cr");
+        let store_lbl = self.next_lbl("ask.store");
+        let grow_lbl = self.next_lbl("ask.grow");
+        let write_lbl = self.next_lbl("ask.write");
+        let done_lbl = self.next_lbl("ask.done");
+
+        self.emit_br(&loop_lbl);
+        self.start_block(&loop_lbl);
+        let ch = self.next_reg();
+        let is_eof = self.next_reg();
+        let is_nl = self.next_reg();
+        let is_stop = self.next_reg();
+        self.emit(format!("{ch} = call i32 @getchar()"));
+        self.emit(format!("{is_eof} = icmp eq i32 {ch}, -1"));
+        self.emit(format!("{is_nl} = icmp eq i32 {ch}, 10"));
+        self.emit(format!("{is_stop} = or i1 {is_eof}, {is_nl}"));
+        self.emit_cond_br(&is_stop, &done_lbl, &check_cr);
+
+        self.start_block(&check_cr);
+        let is_cr = self.next_reg();
+        self.emit(format!("{is_cr} = icmp eq i32 {ch}, 13"));
+        self.emit_cond_br(&is_cr, &loop_lbl, &store_lbl);
+
+        self.start_block(&store_lbl);
+        let cur_len = self.next_reg();
+        let cur_cap = self.next_reg();
+        let need_len = self.next_reg();
+        let need_grow = self.next_reg();
+        self.emit(format!("{cur_len} = load i64, ptr {len_slot}"));
+        self.emit(format!("{cur_cap} = load i64, ptr {cap_slot}"));
+        self.emit(format!("{need_len} = add i64 {cur_len}, 2"));
+        self.emit(format!("{need_grow} = icmp sge i64 {need_len}, {cur_cap}"));
+        self.emit_cond_br(&need_grow, &grow_lbl, &write_lbl);
+
+        self.start_block(&grow_lbl);
+        let old_b = self.next_reg();
+        let new_cap = self.next_reg();
+        let new_b = self.next_reg();
+        self.emit(format!("{old_b} = load ptr, ptr {buf_slot}"));
+        self.emit(format!("{new_cap} = mul i64 {cur_cap}, 2"));
+        self.emit(format!("{new_b} = call ptr @realloc(ptr {old_b}, i64 {new_cap})"));
+        self.emit(format!("store ptr {new_b}, ptr {buf_slot}"));
+        self.emit(format!("store i64 {new_cap}, ptr {cap_slot}"));
+        self.emit_br(&write_lbl);
+
+        self.start_block(&write_lbl);
+        let active_b = self.next_reg();
+        let dst = self.next_reg();
+        let byte = self.next_reg();
+        let next_len = self.next_reg();
+        self.emit(format!("{active_b} = load ptr, ptr {buf_slot}"));
+        self.emit(format!("{dst} = getelementptr inbounds i8, ptr {active_b}, i64 {cur_len}"));
+        self.emit(format!("{byte} = trunc i32 {ch} to i8"));
+        self.emit(format!("store i8 {byte}, ptr {dst}"));
+        self.emit(format!("{next_len} = add i64 {cur_len}, 1"));
+        self.emit(format!("store i64 {next_len}, ptr {len_slot}"));
+        self.emit_br(&loop_lbl);
+
+        self.start_block(&done_lbl);
+        let final_b = self.next_reg();
+        let final_len = self.next_reg();
+        let nul_p = self.next_reg();
+        self.emit(format!("{final_b} = load ptr, ptr {buf_slot}"));
+        self.emit(format!("{final_len} = load i64, ptr {len_slot}"));
+        self.emit(format!("{nul_p} = getelementptr inbounds i8, ptr {final_b}, i64 {final_len}"));
+        self.emit(format!("store i8 0, ptr {nul_p}"));
+        final_b
+    }
+
+    fn emit_bounds_check(&mut self, idx: &str, len: &str, msg: &str) {
+        self.decls.declare_printf();
+        self.decls.declare_exit();
+        let neg = self.next_reg();
+        let high = self.next_reg();
+        let oob = self.next_reg();
+        let fail_lbl = self.next_lbl("bounds.fail");
+        let ok_lbl = self.next_lbl("bounds.ok");
+        self.emit(format!("{neg} = icmp slt i64 {idx}, 0"));
+        self.emit(format!("{high} = icmp sge i64 {idx}, {len}"));
+        self.emit(format!("{oob} = or i1 {neg}, {high}"));
+        self.emit_cond_br(&oob, &fail_lbl, &ok_lbl);
+
+        self.start_block(&fail_lbl);
+        let fmt = self.str_ptr(msg);
+        let c = self.next_reg();
+        self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt}, i64 {idx}, i64 {len})"));
+        self.emit("call void @exit(i32 1)");
+        self.emit("unreachable");
+        self.terminated = true;
+
+        self.start_block(&ok_lbl);
+    }
+
+    fn emit_list_add(&mut self, list_slot: &str, elem_ty: &Type, val: String, val_ty: &Type) {
+        self.uses_list = true;
+        self.decls.declare_malloc();
+        self.decls.declare_realloc();
+        let cv = self.coerce(val, val_ty, elem_ty);
+        let elem_size = elem_ty.byte_size(&self.groups).max(1);
         let data_pp = self.next_reg();
         let len_p = self.next_reg();
         let cap_p = self.next_reg();
-        self.body.push(format!("  {data_pp} = getelementptr inbounds %IList, ptr {list_ptr}, i32 0, i32 0"));
-        self.body.push(format!("  {len_p} = getelementptr inbounds %IList, ptr {list_ptr}, i32 0, i32 1"));
-        self.body.push(format!("  {cap_p} = getelementptr inbounds %IList, ptr {list_ptr}, i32 0, i32 2"));
-
-        let len = self.next_reg();
-        let cap = self.next_reg();
-        let need_grow = self.next_reg();
-        self.body.push(format!("  {len} = load i64, ptr {len_p}"));
-        self.body.push(format!("  {cap} = load i64, ptr {cap_p}"));
-        self.body.push(format!("  {need_grow} = icmp sge i64 {len}, {cap}"));
+        self.emit(format!("{data_pp} = getelementptr inbounds %struct.IList, ptr {list_slot}, i32 0, i32 0"));
+        self.emit(format!("{len_p} = getelementptr inbounds %struct.IList, ptr {list_slot}, i32 0, i32 1"));
+        self.emit(format!("{cap_p} = getelementptr inbounds %struct.IList, ptr {list_slot}, i32 0, i32 2"));
+        let cur_len = self.next_reg();
+        let cur_cap = self.next_reg();
+        let full = self.next_reg();
+        self.emit(format!("{cur_len} = load i64, ptr {len_p}"));
+        self.emit(format!("{cur_cap} = load i64, ptr {cap_p}"));
+        self.emit(format!("{full} = icmp sge i64 {cur_len}, {cur_cap}"));
 
         let grow_lbl = self.next_lbl("list.grow");
-        let store_lbl = self.next_lbl("list.store");
-        self.body.push(format!("  br i1 {need_grow}, label %{grow_lbl}, label %{store_lbl}"));
+        let push_lbl = self.next_lbl("list.push");
+        self.emit_cond_br(&full, &grow_lbl, &push_lbl);
 
-        self.body.push(format!("{grow_lbl}:"));
+        self.start_block(&grow_lbl);
         let is_zero = self.next_reg();
         let doubled = self.next_reg();
         let new_cap = self.next_reg();
-        let new_bytes = self.next_reg();
-        let old_data = self.next_reg();
-        let new_data = self.next_reg();
-        self.body.push(format!("  {is_zero} = icmp eq i64 {cap}, 0"));
-        self.body.push(format!("  {doubled} = mul i64 {cap}, 2"));
-        self.body.push(format!("  {new_cap} = select i1 {is_zero}, i64 4, i64 {doubled}"));
-        self.body.push(format!("  {new_bytes} = mul i64 {new_cap}, {elem_size}"));
-        self.body.push(format!("  {old_data} = load ptr, ptr {data_pp}"));
-        self.body.push(format!("  {new_data} = call ptr @realloc(ptr {old_data}, i64 {new_bytes})"));
-        self.body.push(format!("  store ptr {new_data}, ptr {data_pp}"));
-        self.body.push(format!("  store i64 {new_cap}, ptr {cap_p}"));
-        self.body.push(format!("  br label %{store_lbl}"));
+        let bytes = self.next_reg();
+        let alloc_first = self.next_lbl("list.alloc");
+        let realloc_lbl = self.next_lbl("list.realloc");
+        self.emit(format!("{is_zero} = icmp eq i64 {cur_cap}, 0"));
+        self.emit(format!("{doubled} = mul i64 {cur_cap}, 2"));
+        self.emit(format!("{new_cap} = select i1 {is_zero}, i64 8, i64 {doubled}"));
+        self.emit(format!("{bytes} = mul i64 {new_cap}, {elem_size}"));
+        self.emit_cond_br(&is_zero, &alloc_first, &realloc_lbl);
 
-        self.body.push(format!("{store_lbl}:"));
-        let cur_data = self.next_reg();
-        let slot_ptr = self.next_reg();
-        let next_len = self.next_reg();
-        self.body.push(format!("  {cur_data} = load ptr, ptr {data_pp}"));
-        self.body.push(format!("  {slot_ptr} = getelementptr inbounds {elem_llvm}, ptr {cur_data}, i64 {len}"));
-        self.body.push(format!("  store {elem_llvm} {cv}, ptr {slot_ptr}"));
-        self.body.push(format!("  {next_len} = add i64 {len}, 1"));
-        self.body.push(format!("  store i64 {next_len}, ptr {len_p}"));
+        self.start_block(&alloc_first);
+        let fresh = self.next_reg();
+        self.emit(format!("{fresh} = call ptr @malloc(i64 {bytes})"));
+        self.emit(format!("store ptr {fresh}, ptr {data_pp}"));
+        self.emit(format!("store i64 {new_cap}, ptr {cap_p}"));
+        self.emit_br(&push_lbl);
+
+        self.start_block(&realloc_lbl);
+        let old_p = self.next_reg();
+        let grown = self.next_reg();
+        self.emit(format!("{old_p} = load ptr, ptr {data_pp}"));
+        self.emit(format!("{grown} = call ptr @realloc(ptr {old_p}, i64 {bytes})"));
+        self.emit(format!("store ptr {grown}, ptr {data_pp}"));
+        self.emit(format!("store i64 {new_cap}, ptr {cap_p}"));
+        self.emit_br(&push_lbl);
+
+        self.start_block(&push_lbl);
+        let data_p = self.next_reg();
+        let slot_p = self.next_reg();
+        let new_len = self.next_reg();
+        self.emit(format!("{data_p} = load ptr, ptr {data_pp}"));
+        self.emit(format!(
+            "{slot_p} = getelementptr inbounds {}, ptr {data_p}, i64 {cur_len}",
+            elem_ty.llvm_name()
+        ));
+        self.emit(format!("store {} {cv}, ptr {slot_p}", elem_ty.llvm_name()));
+        self.emit(format!("{new_len} = add i64 {cur_len}, 1"));
+        self.emit(format!("store i64 {new_len}, ptr {len_p}"));
     }
 
-    fn emit_expr_ptr(&mut self, expr: &Expr) -> Option<(String, Type, bool)> {
+    fn emit_lvalue_ptr(&mut self, expr: &Expr) -> Option<(String, Type, bool)> {
         match &expr.kind {
-            ExprKind::Ident(name) => self.lookup(name).map(|(p, t)| (p, t, false)),
+            ExprKind::Ident(name) => self.lookup(name).map(|s| (s.ptr, s.ty, false)),
             ExprKind::Field { target, field } => {
-                let (base_ptr, base_ty, _) = self.emit_expr_ptr(target)?;
+                let (base_ptr, base_ty, _) = self.emit_lvalue_ptr(target)?;
                 if let Type::Group(gname) = base_ty {
                     let fields = self.groups.get(&gname)?.clone();
-                    let (idx, f) = fields.iter().enumerate().find(|(_, f)| &f.name == field)?;
+                    let idx = fields.iter().position(|f| &f.name == field)?;
+                    let fty = fields[idx].ty.clone();
                     let gep = self.next_reg();
-                    self.body.push(format!("  {gep} = getelementptr inbounds %{gname}, ptr {base_ptr}, i32 0, i32 {idx}"));
-                    return Some((gep, f.ty.clone(), false));
-                }
-                None
-            }
-            ExprKind::ValueAt(ptr_expr) => {
-                let (p_reg, pt) = self.emit_expr(ptr_expr);
-                match pt {
-                    Type::Ptr(inner) => Some((p_reg, *inner, false)),
-                    Type::RawPtr | Type::Mem => Some((p_reg, Type::Int64, true)),
-                    _ => None,
+                    self.emit(format!(
+                        "{gep} = getelementptr inbounds %struct.{gname}, ptr {base_ptr}, i32 0, i32 {idx}"
+                    ));
+                    Some((gep, fty, false))
+                } else {
+                    None
                 }
             }
             ExprKind::Index { target, index } => {
-                let (iv, it) = self.emit_expr(index);
-                let idx64 = self.coerce(iv, &it, &Type::Int64);
-                let (base_ptr, base_ty, _) = self.emit_expr_ptr(target)?;
-                match base_ty {
-                    Type::Mem | Type::RawPtr => {
-                        let raw_ptr = self.next_reg();
-                        let gep = self.next_reg();
-                        self.body.push(format!("  {raw_ptr} = load ptr, ptr {base_ptr}"));
-                        self.body.push(format!("  {gep} = getelementptr inbounds i8, ptr {raw_ptr}, i64 {idx64}"));
-                        Some((gep, Type::Int64, true))
+                let (idx_v, idx_t) = self.emit_expr(index);
+                let idx64 = self.coerce(idx_v, &idx_t, &Type::Int64);
+                let (t_val, t_ty) = self.emit_expr_or_slot(target);
+                match t_ty {
+                    Type::List(elem) => {
+                        let data_pp = self.next_reg();
+                        let len_p = self.next_reg();
+                        let len_v = self.next_reg();
+                        self.emit(format!("{data_pp} = getelementptr inbounds %struct.IList, ptr {t_val}, i32 0, i32 0"));
+                        self.emit(format!("{len_p} = getelementptr inbounds %struct.IList, ptr {t_val}, i32 0, i32 1"));
+                        self.emit(format!("{len_v} = load i64, ptr {len_p}"));
+                        self.emit_bounds_check(
+                            &idx64,
+                            &len_v,
+                            "runtime error: list index %lld out of bounds (length %lld)\n",
+                        );
+                        let data_p = self.next_reg();
+                        let elem_p = self.next_reg();
+                        self.emit(format!("{data_p} = load ptr, ptr {data_pp}"));
+                        self.emit(format!(
+                            "{elem_p} = getelementptr inbounds {}, ptr {data_p}, i64 {idx64}",
+                            elem.llvm_name()
+                        ));
+                        Some((elem_p, *elem, false))
                     }
                     Type::Ptr(elem) => {
-                        let raw_ptr = self.next_reg();
-                        let gep = self.next_reg();
-                        self.body.push(format!("  {raw_ptr} = load ptr, ptr {base_ptr}"));
-                        self.body.push(format!("  {gep} = getelementptr inbounds {}, ptr {raw_ptr}, i64 {idx64}", elem.llvm_name()));
-                        Some((gep, *elem, false))
+                        let elem_p = self.next_reg();
+                        self.emit(format!(
+                            "{elem_p} = getelementptr inbounds {}, ptr {t_val}, i64 {idx64}",
+                            elem.llvm_name()
+                        ));
+                        Some((elem_p, *elem, false))
                     }
-                    Type::List(elem) => {
-                        let list_ptr = self.next_reg();
-                        let data_pp = self.next_reg();
-                        let data = self.next_reg();
-                        let gep = self.next_reg();
-                        self.body.push(format!("  {list_ptr} = load ptr, ptr {base_ptr}"));
-                        self.body.push(format!("  {data_pp} = getelementptr inbounds %IList, ptr {list_ptr}, i32 0, i32 0"));
-                        self.body.push(format!("  {data} = load ptr, ptr {data_pp}"));
-                        self.body.push(format!("  {gep} = getelementptr inbounds {}, ptr {data}, i64 {idx64}", elem.llvm_name()));
-                        Some((gep, *elem, false))
+                    Type::RawPtr | Type::Mem => {
+                        let byte_p = self.next_reg();
+                        self.emit(format!(
+                            "{byte_p} = getelementptr inbounds i8, ptr {t_val}, i64 {idx64}"
+                        ));
+                        Some((byte_p, Type::Int64, true))
                     }
+                    _ => None,
+                }
+            }
+            ExprKind::ValueAt(ptr_expr) => {
+                let (p, pt) = self.emit_expr(ptr_expr);
+                match pt {
+                    Type::Ptr(inner) => Some((p, *inner, false)),
+                    Type::RawPtr | Type::Mem => Some((p, Type::Int64, true)),
                     _ => None,
                 }
             }
@@ -601,883 +671,1203 @@ impl Emitter {
         }
     }
 
-    fn infer_list_elem(&self, items: &[Expr]) -> Type {
-        let Some(first) = items.first() else { return Type::Int64; };
-        match &first.kind {
-            ExprKind::Float(_) => Type::Float64,
-            ExprKind::Bool(_) => Type::Bool,
-            ExprKind::Str(_) | ExprKind::Interp(_) => Type::Str,
-            ExprKind::Ident(n) => self.lookup(n).map(|(_, t)| t).unwrap_or(Type::Int64),
-            ExprKind::Call { callee, .. } if self.groups.contains_key(callee) => Type::Group(callee.clone()),
-            _ => Type::Int64,
+    /// Returns a pointer to a List slot (avoiding copying the struct) or the value itself.
+    fn emit_expr_or_slot(&mut self, expr: &Expr) -> (String, Type) {
+        if let ExprKind::Ident(name) = &expr.kind {
+            if let Some(slot) = self.lookup(name) {
+                if matches!(slot.ty, Type::List(_)) {
+                    return (slot.ptr, slot.ty);
+                }
+            }
         }
+        let (v, t) = self.emit_expr(expr);
+        if matches!(t, Type::List(_)) {
+            let tmp = self.alloc_entry("%struct.IList");
+            self.emit(format!("store %struct.IList {v}, ptr {tmp}"));
+            (tmp, t)
+        } else {
+            (v, t)
+        }
+    }
+
+    fn emit_binary_op(&mut self, op: &BinaryOp, lv: String, lt: &Type, rv: String, rt: &Type) -> (String, Type) {
+        if matches!(op, BinaryOp::Add) && *lt == Type::Str && *rt == Type::Str {
+            return (self.emit_str_concat(lv, rv), Type::Str);
+        }
+        if matches!(op, BinaryOp::Eq | BinaryOp::Neq) && *lt == Type::Str && *rt == Type::Str {
+            self.decls.declare_strcmp();
+            let diff = self.next_reg();
+            let r = self.next_reg();
+            let pred = if matches!(op, BinaryOp::Eq) { "eq" } else { "ne" };
+            self.emit(format!("{diff} = call i32 @strcmp(ptr {lv}, ptr {rv})"));
+            self.emit(format!("{r} = icmp {pred} i32 {diff}, 0"));
+            return (r, Type::Bool);
+        }
+        if matches!(op, BinaryOp::Eq | BinaryOp::Neq) && lt.is_pointer_like() && rt.is_pointer_like() {
+            let r = self.next_reg();
+            let pred = if matches!(op, BinaryOp::Eq) { "eq" } else { "ne" };
+            self.emit(format!("{r} = icmp {pred} ptr {lv}, {rv}"));
+            return (r, Type::Bool);
+        }
+        let common = promote_numeric(lt, rt);
+        let l = self.coerce(lv, lt, &common);
+        let r = self.coerce(rv, rt, &common);
+        let out = self.next_reg();
+        let is_float = common.is_float();
+        let is_unsigned = common.is_unsigned_int();
+        let llvm_ty = common.llvm_name();
+
+        let (inst, res_ty) = match op {
+            BinaryOp::Add => (format!("{} {llvm_ty} {l}, {r}", if is_float { "fadd" } else { "add" }), common),
+            BinaryOp::Sub => (format!("{} {llvm_ty} {l}, {r}", if is_float { "fsub" } else { "sub" }), common),
+            BinaryOp::Mul => (format!("{} {llvm_ty} {l}, {r}", if is_float { "fmul" } else { "mul" }), common),
+            BinaryOp::Div => {
+                let op_name = if is_float { "fdiv" } else if is_unsigned { "udiv" } else { "sdiv" };
+                (format!("{op_name} {llvm_ty} {l}, {r}"), common)
+            }
+            BinaryOp::Mod => {
+                let op_name = if is_float { "frem" } else if is_unsigned { "urem" } else { "srem" };
+                (format!("{op_name} {llvm_ty} {l}, {r}"), common)
+            }
+            BinaryOp::Eq => {
+                let line = if is_float { format!("fcmp oeq {llvm_ty} {l}, {r}") } else { format!("icmp eq {llvm_ty} {l}, {r}") };
+                (line, Type::Bool)
+            }
+            BinaryOp::Neq => {
+                let line = if is_float { format!("fcmp one {llvm_ty} {l}, {r}") } else { format!("icmp ne {llvm_ty} {l}, {r}") };
+                (line, Type::Bool)
+            }
+            BinaryOp::Lt => {
+                let line = if is_float { format!("fcmp olt {llvm_ty} {l}, {r}") } else if is_unsigned { format!("icmp ult {llvm_ty} {l}, {r}") } else { format!("icmp slt {llvm_ty} {l}, {r}") };
+                (line, Type::Bool)
+            }
+            BinaryOp::Lte => {
+                let line = if is_float { format!("fcmp ole {llvm_ty} {l}, {r}") } else if is_unsigned { format!("icmp ule {llvm_ty} {l}, {r}") } else { format!("icmp sle {llvm_ty} {l}, {r}") };
+                (line, Type::Bool)
+            }
+            BinaryOp::Gt => {
+                let line = if is_float { format!("fcmp ogt {llvm_ty} {l}, {r}") } else if is_unsigned { format!("icmp ugt {llvm_ty} {l}, {r}") } else { format!("icmp sgt {llvm_ty} {l}, {r}") };
+                (line, Type::Bool)
+            }
+            BinaryOp::Gte => {
+                let line = if is_float { format!("fcmp oge {llvm_ty} {l}, {r}") } else if is_unsigned { format!("icmp uge {llvm_ty} {l}, {r}") } else { format!("icmp sge {llvm_ty} {l}, {r}") };
+                (line, Type::Bool)
+            }
+            BinaryOp::And | BinaryOp::Or => ("add i1 0, 0".to_string(), Type::Bool),
+        };
+        self.emit(format!("{out} = {inst}"));
+        (out, res_ty)
     }
 
     fn emit_expr(&mut self, expr: &Expr) -> (String, Type) {
         match &expr.kind {
             ExprKind::Int(v) => (v.to_string(), Type::Int64),
-            ExprKind::Float(v) => {
-                let s = format!("{v}");
-                let lit = if s.contains('.') {
-                    s
-                } else if let Some(idx) = s.find('e') {
-                    format!("{}.0{}", &s[..idx], &s[idx..])
+            ExprKind::Float(f) => {
+                let s = if f.fract() == 0.0 && f.abs() < 1e15 {
+                    format!("{f:.1}")
                 } else {
-                    format!("{s}.0")
+                    format!("{f:?}")
                 };
-                (lit, Type::Float64)
+                (s, Type::Float64)
             }
-            ExprKind::Bool(b) => (if *b { "1" } else { "0" }.to_string(), Type::Bool),
+            ExprKind::Bool(b) => (if *b { "true" } else { "false" }.to_string(), Type::Bool),
             ExprKind::Null => ("null".to_string(), Type::RawPtr),
-            ExprKind::Str(s) => (self.intern(s, ".str"), Type::Str),
-            ExprKind::Interp(_) => (self.intern("<interp>", ".str"), Type::Str),
+            ExprKind::Str(s) => (self.str_ptr(s), Type::Str),
+            ExprKind::Interp(parts) => (self.emit_interp_to_str(parts), Type::Str),
+            ExprKind::Sizeof(ty) => (ty.byte_size(&self.groups).to_string(), Type::Int64),
+            ExprKind::Ident(name) => {
+                if let Some(slot) = self.lookup(name) {
+                    let r = self.next_reg();
+                    self.emit(format!("{r} = load {}, ptr {}", slot.ty.llvm_name(), slot.ptr));
+                    (r, slot.ty)
+                } else {
+                    ("0".to_string(), Type::Int64)
+                }
+            }
             ExprKind::List(items) => {
                 self.uses_list = true;
-                self.uses_malloc = true;
-                let elem_ty = self.infer_list_elem(items);
-                let init_cap = items.len().max(4) as i64;
-                let elem_size = elem_ty.byte_size();
-                let header = self.next_reg();
-                let data = self.next_reg();
-                let f0 = self.next_reg();
-                let f1 = self.next_reg();
-                let f2 = self.next_reg();
-                self.body.push(format!("  {header} = call ptr @malloc(i64 24)"));
-                self.body.push(format!("  {data} = call ptr @malloc(i64 {})", init_cap * elem_size));
-                self.body.push(format!("  {f0} = getelementptr inbounds %IList, ptr {header}, i32 0, i32 0"));
-                self.body.push(format!("  store ptr {data}, ptr {f0}"));
-                self.body.push(format!("  {f1} = getelementptr inbounds %IList, ptr {header}, i32 0, i32 1"));
-                self.body.push(format!("  store i64 0, ptr {f1}"));
-                self.body.push(format!("  {f2} = getelementptr inbounds %IList, ptr {header}, i32 0, i32 2"));
-                self.body.push(format!("  store i64 {init_cap}, ptr {f2}"));
+                let list_slot = self.alloc_entry("%struct.IList");
+                self.emit(format!("store %struct.IList zeroinitializer, ptr {list_slot}"));
+                let mut elem_ty = Type::Int64;
+                let mut vals = Vec::new();
                 for item in items {
-                    let (vr, vt) = self.emit_expr(item);
-                    self.emit_list_add(&header, &elem_ty, vr, &vt);
-                }
-                (header, Type::List(Box::new(elem_ty)))
-            }
-            ExprKind::Index { .. } => {
-                let Some((ptr, ty, is_byte)) = self.emit_expr_ptr(expr) else {
-                    return ("0".to_string(), Type::Int64);
-                };
-                if is_byte {
-                    let raw = self.next_reg();
-                    let ext = self.next_reg();
-                    self.body.push(format!("  {raw} = load i8, ptr {ptr}"));
-                    self.body.push(format!("  {ext} = zext i8 {raw} to i64"));
-                    return (ext, Type::Int64);
-                }
-                let r = self.next_reg();
-                self.body.push(format!("  {r} = load {}, ptr {ptr}", ty.llvm_name()));
-                (r, ty)
-            }
-            ExprKind::Field { target, field } => {
-                if field == "len" {
-                    if let Some((bp, Type::List(_), _)) = self.emit_expr_ptr(target) {
-                        self.uses_list = true;
-                        let list_ptr = self.next_reg();
-                        let len_p = self.next_reg();
-                        let len = self.next_reg();
-                        self.body.push(format!("  {list_ptr} = load ptr, ptr {bp}"));
-                        self.body.push(format!("  {len_p} = getelementptr inbounds %IList, ptr {list_ptr}, i32 0, i32 1"));
-                        self.body.push(format!("  {len} = load i64, ptr {len_p}"));
-                        return (len, Type::Int64);
+                    let (v, t) = self.emit_expr(item);
+                    if vals.is_empty() {
+                        elem_ty = t.clone();
+                    } else if elem_ty.is_numeric() && t.is_numeric() {
+                        elem_ty = promote_numeric(&elem_ty, &t);
                     }
+                    vals.push((v, t));
                 }
-                let Some((ptr, ty, _)) = self.emit_expr_ptr(expr) else {
-                    return ("0".to_string(), Type::Int64);
-                };
-                let r = self.next_reg();
-                self.body.push(format!("  {r} = load {}, ptr {ptr}", ty.llvm_name()));
-                (r, ty)
-            }
-            ExprKind::Method { target, name, args } => {
-                if name == "add" && args.len() == 1 {
-                    if let Some((bp, Type::List(elem), _)) = self.emit_expr_ptr(target) {
-                        let list_ptr = self.next_reg();
-                        self.body.push(format!("  {list_ptr} = load ptr, ptr {bp}"));
-                        let (vr, vt) = self.emit_expr(&args[0]);
-                        self.emit_list_add(&list_ptr, &elem, vr, &vt);
-                    }
+                for (v, t) in vals {
+                    self.emit_list_add(&list_slot, &elem_ty, v, &t);
                 }
-                (String::new(), Type::Void)
-            }
-            ExprKind::Ident(name) => {
-                let Some((ptr, ty)) = self.lookup(name) else {
-                    return ("0".to_string(), Type::Int64);
-                };
-                let r = self.next_reg();
-                self.body.push(format!("  {r} = load {}, ptr {ptr}", ty.llvm_name()));
-                (r, ty)
+                let out = self.next_reg();
+                self.emit(format!("{out} = load %struct.IList, ptr {list_slot}"));
+                (out, Type::List(Box::new(elem_ty)))
             }
             ExprKind::Unary { op, operand } => {
-                let (v, ty) = self.emit_expr(operand);
+                let (v, t) = self.emit_expr(operand);
                 let r = self.next_reg();
-                if op == "-" {
-                    if ty.is_float() { self.body.push(format!("  {r} = fneg {} {v}", ty.llvm_name())); }
-                    else { self.body.push(format!("  {r} = sub {} 0, {v}", ty.llvm_name())); }
-                    (r, ty)
-                } else {
-                    self.body.push(format!("  {r} = xor i1 {v}, true"));
-                    (r, Type::Bool)
+                match op {
+                    UnaryOp::Neg => {
+                        if t.is_float() {
+                            self.emit(format!("{r} = fneg {} {v}", t.llvm_name()));
+                        } else {
+                            self.emit(format!("{r} = sub {} 0, {v}", t.llvm_name()));
+                        }
+                        (r, t)
+                    }
+                    UnaryOp::Not => {
+                        self.emit(format!("{r} = xor i1 {v}, true"));
+                        (r, Type::Bool)
+                    }
                 }
+            }
+            ExprKind::Binary { op: BinaryOp::And, left, right } => {
+                let res_slot = self.alloc_entry("i1");
+                let (lv, _) = self.emit_expr(left);
+                let rhs_lbl = self.next_lbl("and.rhs");
+                let short_lbl = self.next_lbl("and.short");
+                let end_lbl = self.next_lbl("and.end");
+                self.emit_cond_br(&lv, &rhs_lbl, &short_lbl);
+
+                self.start_block(&short_lbl);
+                self.emit(format!("store i1 false, ptr {res_slot}"));
+                self.emit_br(&end_lbl);
+
+                self.start_block(&rhs_lbl);
+                let (rv, _) = self.emit_expr(right);
+                self.emit(format!("store i1 {rv}, ptr {res_slot}"));
+                self.emit_br(&end_lbl);
+
+                self.start_block(&end_lbl);
+                let out = self.next_reg();
+                self.emit(format!("{out} = load i1, ptr {res_slot}"));
+                (out, Type::Bool)
+            }
+            ExprKind::Binary { op: BinaryOp::Or, left, right } => {
+                let res_slot = self.alloc_entry("i1");
+                let (lv, _) = self.emit_expr(left);
+                let short_lbl = self.next_lbl("or.short");
+                let rhs_lbl = self.next_lbl("or.rhs");
+                let end_lbl = self.next_lbl("or.end");
+                self.emit_cond_br(&lv, &short_lbl, &rhs_lbl);
+
+                self.start_block(&short_lbl);
+                self.emit(format!("store i1 true, ptr {res_slot}"));
+                self.emit_br(&end_lbl);
+
+                self.start_block(&rhs_lbl);
+                let (rv, _) = self.emit_expr(right);
+                self.emit(format!("store i1 {rv}, ptr {res_slot}"));
+                self.emit_br(&end_lbl);
+
+                self.start_block(&end_lbl);
+                let out = self.next_reg();
+                self.emit(format!("{out} = load i1, ptr {res_slot}"));
+                (out, Type::Bool)
             }
             ExprKind::Binary { op, left, right } => {
-                let (lr, lt) = self.emit_expr(left);
-                let (rr, rt) = self.emit_expr(right);
-                if op == "and" || op == "or" {
-                    let r = self.next_reg();
-                    self.body.push(format!("  {r} = {op} i1 {lr}, {rr}"));
-                    return (r, Type::Bool);
-                }
-                let ty = if lt == Type::Float64 || rt == Type::Float64 { Type::Float64 }
-                else if lt == Type::Float32 || rt == Type::Float32 { Type::Float32 }
-                else if lt == Type::Int32 && rt == Type::Int32 { Type::Int32 }
-                else { Type::Int64 };
-                let lv = self.coerce(lr, &lt, &ty);
-                let rv = self.coerce(rr, &rt, &ty);
-                let r = self.next_reg();
-                if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
-                    let pred = match (ty.is_float(), op.as_str()) {
-                        (true, "==") => "fcmp oeq", (true, "!=") => "fcmp one",
-                        (true, "<") => "fcmp olt",  (true, "<=") => "fcmp ole",
-                        (true, ">") => "fcmp ogt",  (true, ">=") => "fcmp oge",
-                        (false, "==") => "icmp eq", (false, "!=") => "icmp ne",
-                        (false, "<") => "icmp slt", (false, "<=") => "icmp sle",
-                        (false, ">") => "icmp sgt", _ => "icmp sge",
-                    };
-                    self.body.push(format!("  {r} = {pred} {} {lv}, {rv}", ty.llvm_name()));
-                    return (r, Type::Bool);
-                }
-                let instr = match (ty.is_float(), op.as_str()) {
-                    (true, "+") => "fadd", (true, "-") => "fsub", (true, "*") => "fmul", (true, "/") => "fdiv", (true, "%") => "frem",
-                    (false, "+") => "add", (false, "-") => "sub", (false, "*") => "mul", (false, "/") => "sdiv", _ => "srem",
-                };
-                self.body.push(format!("  {r} = {instr} {} {lv}, {rv}", ty.llvm_name()));
-                (r, ty)
+                let (lv, lt) = self.emit_expr(left);
+                let (rv, rt) = self.emit_expr(right);
+                self.emit_binary_op(op, lv, &lt, rv, &rt)
             }
-            ExprKind::Call { callee, args } => {
-                if let Some(fields) = self.groups.get(callee).cloned() {
-                    let tmp = self.next_reg();
-                    self.body.push(format!("  {tmp} = alloca %{callee}"));
-                    for (idx, f) in fields.iter().enumerate() {
-                        let arg = args.iter().find(|a| a.name.as_deref() == Some(f.name.as_str())).or_else(|| args.get(idx));
-                        if let Some(a) = arg {
-                            let (vr, vt) = self.emit_expr(&a.value);
-                            let cv = self.coerce(vr, &vt, &f.ty);
-                            let gep = self.next_reg();
-                            self.body.push(format!("  {gep} = getelementptr inbounds %{callee}, ptr {tmp}, i32 0, i32 {idx}"));
-                            self.body.push(format!("  store {} {cv}, ptr {gep}", f.ty.llvm_name()));
-                        }
-                    }
-                    let loaded = self.next_reg();
-                    self.body.push(format!("  {loaded} = load %{callee}, ptr {tmp}"));
-                    return (loaded, Type::Group(callee.clone()));
-                }
-                if callee == "write_file" {
-                    return self.emit_write_file(args);
-                }
-                if callee == "read_file" {
-                    return self.emit_read_file(args);
-                }
-                let (params, ret) = self.fn_sigs.get(callee).cloned().unwrap_or((vec![], Type::Void));
-                let mut rendered = Vec::new();
-                for (i, arg) in args.iter().enumerate() {
-                    let (v, ty) = self.emit_expr(&arg.value);
-                    let target = params.get(i).cloned().unwrap_or_else(|| ty.clone());
-                    let coerced = self.coerce(v, &ty, &target);
-                    rendered.push(format!("{} {coerced}", target.llvm_name()));
-                }
-                if ret == Type::Void {
-                    self.body.push(format!("  call void @{callee}({})", rendered.join(", ")));
-                    (String::new(), Type::Void)
-                } else {
-                    let r = self.next_reg();
-                    self.body.push(format!("  {r} = call {} @{callee}({})", ret.llvm_name(), rendered.join(", ")));
-                    (r, ret)
-                }
+            ExprKind::Cast { expr: inner, target } => {
+                let (v, ft) = self.emit_expr(inner);
+                let r = self.coerce(v, &ft, target);
+                (r, target.clone())
             }
-            ExprKind::Ask(prompt) => self.emit_ask(prompt),
+            ExprKind::Ask(prompt) => (self.emit_ask(prompt), Type::Str),
             ExprKind::AddressOf(target) => {
-                let Some((ptr, ty, is_byte)) = self.emit_expr_ptr(target) else {
-                    return ("null".to_string(), Type::RawPtr);
-                };
-                if is_byte || ty == Type::Mem {
-                    (ptr, Type::RawPtr)
+                if let Some((ptr, ty, _)) = self.emit_lvalue_ptr(target) {
+                    if ty == Type::Mem {
+                        (ptr, Type::RawPtr)
+                    } else {
+                        (ptr, Type::Ptr(Box::new(ty)))
+                    }
                 } else {
-                    (ptr, Type::Ptr(Box::new(ty)))
+                    ("null".to_string(), Type::RawPtr)
                 }
             }
             ExprKind::ValueAt(ptr_expr) => {
-                let (p_reg, pt) = self.emit_expr(ptr_expr);
+                let (p, pt) = self.emit_expr(ptr_expr);
                 match pt {
                     Type::Ptr(inner) => {
                         let r = self.next_reg();
-                        self.body.push(format!("  {r} = load {}, ptr {p_reg}", inner.llvm_name()));
+                        self.emit(format!("{r} = load {}, ptr {p}", inner.llvm_name()));
                         (r, *inner)
                     }
                     Type::RawPtr | Type::Mem => {
-                        let raw = self.next_reg();
-                        let ext = self.next_reg();
-                        self.body.push(format!("  {raw} = load i8, ptr {p_reg}"));
-                        self.body.push(format!("  {ext} = zext i8 {raw} to i64"));
-                        (ext, Type::Int64)
+                        let b = self.next_reg();
+                        let z = self.next_reg();
+                        self.emit(format!("{b} = load i8, ptr {p}"));
+                        self.emit(format!("{z} = zext i8 {b} to i64"));
+                        (z, Type::Int64)
                     }
                     _ => ("0".to_string(), Type::Int64),
                 }
             }
-        }
-    }
-
-    fn emit_ask(&mut self, prompt: &Expr) -> (String, Type) {
-        self.uses_ask = true;
-        self.uses_malloc = true;
-
-        self.emit_printf(prompt, false);
-        let _fl = self.next_reg();
-        self.body.push(format!("  {_fl} = call i32 @fflush(ptr null)"));
-
-        let buf = self.next_reg();
-        self.body.push(format!("  {buf} = call ptr @malloc(i64 1024)"));
-        self.body.push(format!("  store i8 0, ptr {buf}"));
-
-        let stdin_ptr = self.next_reg();
-        let res_ptr = self.next_reg();
-        let is_null = self.next_reg();
-        let len_slot = self.next_reg();
-        self.body.push(format!("  {stdin_ptr} = load ptr, ptr @stdin"));
-        self.body.push(format!("  {res_ptr} = call ptr @fgets(ptr {buf}, i32 1024, ptr {stdin_ptr})"));
-        self.body.push(format!("  {is_null} = icmp eq ptr {res_ptr}, null"));
-        self.body.push(format!("  {len_slot} = alloca i64"));
-        self.body.push(format!("  store i64 0, ptr {len_slot}"));
-
-        let have_lbl = self.next_lbl("ask.have");
-        let trim_cond = self.next_lbl("ask.trim.cond");
-        let trim_check = self.next_lbl("ask.trim.check");
-        let trim_body = self.next_lbl("ask.trim.body");
-        let trim_end = self.next_lbl("ask.end");
-
-        self.body.push(format!("  br i1 {is_null}, label %{trim_end}, label %{have_lbl}"));
-
-        self.body.push(format!("{have_lbl}:"));
-        let raw_len = self.next_reg();
-        self.body.push(format!("  {raw_len} = call i64 @strlen(ptr {buf})"));
-        self.body.push(format!("  store i64 {raw_len}, ptr {len_slot}"));
-        self.body.push(format!("  br label %{trim_cond}"));
-
-        self.body.push(format!("{trim_cond}:"));
-        let cur_len = self.next_reg();
-        let has_chars = self.next_reg();
-        self.body.push(format!("  {cur_len} = load i64, ptr {len_slot}"));
-        self.body.push(format!("  {has_chars} = icmp sgt i64 {cur_len}, 0"));
-        self.body.push(format!("  br i1 {has_chars}, label %{trim_check}, label %{trim_end}"));
-
-        self.body.push(format!("{trim_check}:"));
-        let prev_idx = self.next_reg();
-        let ch_ptr = self.next_reg();
-        let ch = self.next_reg();
-        let is_nl = self.next_reg();
-        let is_cr = self.next_reg();
-        let is_eol = self.next_reg();
-        self.body.push(format!("  {prev_idx} = sub i64 {cur_len}, 1"));
-        self.body.push(format!("  {ch_ptr} = getelementptr inbounds i8, ptr {buf}, i64 {prev_idx}"));
-        self.body.push(format!("  {ch} = load i8, ptr {ch_ptr}"));
-        self.body.push(format!("  {is_nl} = icmp eq i8 {ch}, 10"));
-        self.body.push(format!("  {is_cr} = icmp eq i8 {ch}, 13"));
-        self.body.push(format!("  {is_eol} = or i1 {is_nl}, {is_cr}"));
-        self.body.push(format!("  br i1 {is_eol}, label %{trim_body}, label %{trim_end}"));
-
-        self.body.push(format!("{trim_body}:"));
-        self.body.push(format!("  store i8 0, ptr {ch_ptr}"));
-        self.body.push(format!("  store i64 {prev_idx}, ptr {len_slot}"));
-        self.body.push(format!("  br label %{trim_cond}"));
-
-        self.body.push(format!("{trim_end}:"));
-        (buf, Type::Str)
-    }
-
-    fn emit_write_file(&mut self, args: &[crate::ast::NamedArg]) -> (String, Type) {
-        self.uses_file_io = true;
-        let (path_reg, _) = self.emit_expr(&args[0].value);
-        let (text_reg, _) = self.emit_expr(&args[1].value);
-        let mode = self.intern("w", ".mode_w");
-
-        let fp = self.next_reg();
-        let is_null = self.next_reg();
-        self.body.push(format!("  {fp} = call ptr @fopen(ptr {path_reg}, ptr {mode})"));
-        self.body.push(format!("  {is_null} = icmp eq ptr {fp}, null"));
-
-        let err_lbl = self.next_lbl("write.err");
-        let ok_lbl = self.next_lbl("write.ok");
-        self.body.push(format!("  br i1 {is_null}, label %{err_lbl}, label %{ok_lbl}"));
-
-        self.body.push(format!("{err_lbl}:"));
-        let err_fmt = self.intern("error: could not open file '%s' for writing\n", ".err");
-        let err_call = self.next_reg();
-        self.body.push(format!("  {err_call} = call i32 (ptr, ...) @printf(ptr {err_fmt}, ptr {path_reg})"));
-        self.body.push("  call void @exit(i32 1)".to_string());
-        self.body.push("  unreachable".to_string());
-
-        self.body.push(format!("{ok_lbl}:"));
-        let put_res = self.next_reg();
-        let close_res = self.next_reg();
-        self.body.push(format!("  {put_res} = call i32 @fputs(ptr {text_reg}, ptr {fp})"));
-        self.body.push(format!("  {close_res} = call i32 @fclose(ptr {fp})"));
-        (String::new(), Type::Void)
-    }
-
-    fn emit_read_file(&mut self, args: &[crate::ast::NamedArg]) -> (String, Type) {
-        self.uses_file_io = true;
-        self.uses_malloc = true;
-        let (path_reg, _) = self.emit_expr(&args[0].value);
-        let mode = self.intern("rb", ".mode_rb");
-
-        let fp = self.next_reg();
-        let is_null = self.next_reg();
-        self.body.push(format!("  {fp} = call ptr @fopen(ptr {path_reg}, ptr {mode})"));
-        self.body.push(format!("  {is_null} = icmp eq ptr {fp}, null"));
-
-        let err_lbl = self.next_lbl("read.err");
-        let ok_lbl = self.next_lbl("read.ok");
-        self.body.push(format!("  br i1 {is_null}, label %{err_lbl}, label %{ok_lbl}"));
-
-        self.body.push(format!("{err_lbl}:"));
-        let err_fmt = self.intern("error: could not open file '%s' for reading\n", ".err");
-        let err_call = self.next_reg();
-        self.body.push(format!("  {err_call} = call i32 (ptr, ...) @printf(ptr {err_fmt}, ptr {path_reg})"));
-        self.body.push("  call void @exit(i32 1)".to_string());
-        self.body.push("  unreachable".to_string());
-
-        self.body.push(format!("{ok_lbl}:"));
-        let seek_end = self.next_reg();
-        let raw_size = self.next_reg();
-        let neg_size = self.next_reg();
-        let file_size = self.next_reg();
-        let seek_set = self.next_reg();
-        let alloc_size = self.next_reg();
-        let buf = self.next_reg();
-        let buf_null = self.next_reg();
-        self.body.push(format!("  {seek_end} = call i32 @fseek(ptr {fp}, i64 0, i32 2)"));
-        self.body.push(format!("  {raw_size} = call i64 @ftell(ptr {fp})"));
-        self.body.push(format!("  {neg_size} = icmp slt i64 {raw_size}, 0"));
-        self.body.push(format!("  {file_size} = select i1 {neg_size}, i64 0, i64 {raw_size}"));
-        self.body.push(format!("  {seek_set} = call i32 @fseek(ptr {fp}, i64 0, i32 0)"));
-        self.body.push(format!("  {alloc_size} = add i64 {file_size}, 1"));
-        self.body.push(format!("  {buf} = call ptr @malloc(i64 {alloc_size})"));
-        self.body.push(format!("  {buf_null} = icmp eq ptr {buf}, null"));
-
-        let oom_lbl = self.next_lbl("read.oom");
-        let cont_lbl = self.next_lbl("read.cont");
-        self.body.push(format!("  br i1 {buf_null}, label %{oom_lbl}, label %{cont_lbl}"));
-
-        self.body.push(format!("{oom_lbl}:"));
-        let oom_fmt = self.intern("error: out of memory reading file '%s'\n", ".err");
-        let oom_call = self.next_reg();
-        let oom_close = self.next_reg();
-        self.body.push(format!("  {oom_call} = call i32 (ptr, ...) @printf(ptr {oom_fmt}, ptr {path_reg})"));
-        self.body.push(format!("  {oom_close} = call i32 @fclose(ptr {fp})"));
-        self.body.push("  call void @exit(i32 1)".to_string());
-        self.body.push("  unreachable".to_string());
-
-        self.body.push(format!("{cont_lbl}:"));
-        let nread = self.next_reg();
-        let end_ptr = self.next_reg();
-        let close_res = self.next_reg();
-        self.body.push(format!("  {nread} = call i64 @fread(ptr {buf}, i64 1, i64 {file_size}, ptr {fp})"));
-        self.body.push(format!("  {end_ptr} = getelementptr inbounds i8, ptr {buf}, i64 {nread}"));
-        self.body.push(format!("  store i8 0, ptr {end_ptr}"));
-        self.body.push(format!("  {close_res} = call i32 @fclose(ptr {fp})"));
-        (buf, Type::Str)
-    }
-
-    fn emit_printf(&mut self, expr: &Expr, add_newline: bool) {
-        let mut fmt = String::new();
-        let mut args = Vec::new();
-
-        if let ExprKind::Interp(parts) = &expr.kind {
-            for part in parts {
-                match part {
-                    InterpPart::Text(t) => fmt.push_str(&t.replace('%', "%%")),
-                    InterpPart::Expr(e) => {
-                        let (reg, ty) = self.emit_expr(e);
-                        self.push_printf_arg(&mut fmt, &mut args, reg, &ty);
+            ExprKind::Index { .. } => {
+                if let Some((ptr, ty, is_byte)) = self.emit_lvalue_ptr(expr) {
+                    if is_byte {
+                        let b = self.next_reg();
+                        let z = self.next_reg();
+                        self.emit(format!("{b} = load i8, ptr {ptr}"));
+                        self.emit(format!("{z} = zext i8 {b} to i64"));
+                        (z, Type::Int64)
+                    } else {
+                        let r = self.next_reg();
+                        self.emit(format!("{r} = load {}, ptr {ptr}", ty.llvm_name()));
+                        (r, ty)
                     }
+                } else {
+                    ("0".to_string(), Type::Int64)
                 }
             }
-        } else {
-            let (reg, ty) = self.emit_expr(expr);
-            self.push_printf_arg(&mut fmt, &mut args, reg, &ty);
-        }
-
-        if add_newline {
-            fmt.push('\n');
-        }
-        let fmt_global = self.intern(&fmt, ".fmt");
-        let r = self.next_reg();
-        if args.is_empty() {
-            self.body.push(format!("  {r} = call i32 (ptr, ...) @printf(ptr {fmt_global})"));
-        } else {
-            self.body.push(format!("  {r} = call i32 (ptr, ...) @printf(ptr {fmt_global}, {})", args.join(", ")));
-        }
-    }
-
-    fn emit_say(&mut self, expr: &Expr) {
-        self.emit_printf(expr, true);
-    }
-
-    fn push_printf_arg(&mut self, fmt: &mut String, args: &mut Vec<String>, reg: String, ty: &Type) {
-        match ty {
-            Type::Str => { fmt.push_str("%s"); args.push(format!("ptr {reg}")); }
-            Type::Int32 => { fmt.push_str("%d"); args.push(format!("i32 {reg}")); }
-            Type::Int64 => { fmt.push_str("%lld"); args.push(format!("i64 {reg}")); }
-            Type::Float32 => {
-                fmt.push_str("%g");
-                let ext = self.next_reg();
-                self.body.push(format!("  {ext} = fpext float {reg} to double"));
-                args.push(format!("double {ext}"));
+            ExprKind::Field { target, field } => {
+                let (t_val, t_ty) = self.emit_expr_or_slot(target);
+                match t_ty {
+                    Type::List(_) if field == "len" => {
+                        let len_p = self.next_reg();
+                        let len_v = self.next_reg();
+                        self.emit(format!("{len_p} = getelementptr inbounds %struct.IList, ptr {t_val}, i32 0, i32 1"));
+                        self.emit(format!("{len_v} = load i64, ptr {len_p}"));
+                        (len_v, Type::Int64)
+                    }
+                    Type::Str if field == "len" => {
+                        self.decls.declare_strlen();
+                        let len_v = self.next_reg();
+                        self.emit(format!("{len_v} = call i64 @strlen(ptr {t_val})"));
+                        (len_v, Type::Int64)
+                    }
+                    Type::Group(gname) => {
+                        if let Some(fields) = self.groups.get(&gname).cloned() {
+                            if let Some(idx) = fields.iter().position(|f| &f.name == field) {
+                                let fty = fields[idx].ty.clone();
+                                let tmp = self.alloc_entry(&format!("%struct.{gname}"));
+                                self.emit(format!("store %struct.{gname} {t_val}, ptr {tmp}"));
+                                let gep = self.next_reg();
+                                let out = self.next_reg();
+                                self.emit(format!(
+                                    "{gep} = getelementptr inbounds %struct.{gname}, ptr {tmp}, i32 0, i32 {idx}"
+                                ));
+                                self.emit(format!("{out} = load {}, ptr {gep}", fty.llvm_name()));
+                                return (out, fty);
+                            }
+                        }
+                        ("0".to_string(), Type::Int64)
+                    }
+                    _ => ("0".to_string(), Type::Int64),
+                }
             }
-            Type::Float64 => { fmt.push_str("%g"); args.push(format!("double {reg}")); }
-            Type::Bool => {
-                fmt.push_str("%s");
-                let t_str = self.intern("true", ".bool_t");
-                let f_str = self.intern("false", ".bool_f");
-                let sel = self.next_reg();
-                self.body.push(format!("  {sel} = select i1 {reg}, ptr {t_str}, ptr {f_str}"));
-                args.push(format!("ptr {sel}"));
+            ExprKind::Method { target, name, args } => {
+                if let Some((list_slot, Type::List(elem), _)) = self.emit_lvalue_ptr(target) {
+                    if name == "add" && !args.is_empty() {
+                        let (v, t) = self.emit_expr(&args[0]);
+                        self.emit_list_add(&list_slot, &elem, v, &t);
+                        return (String::new(), Type::Void);
+                    }
+                    if name == "pop" {
+                        let data_pp = self.next_reg();
+                        let len_p = self.next_reg();
+                        let cur_len = self.next_reg();
+                        self.emit(format!("{data_pp} = getelementptr inbounds %struct.IList, ptr {list_slot}, i32 0, i32 0"));
+                        self.emit(format!("{len_p} = getelementptr inbounds %struct.IList, ptr {list_slot}, i32 0, i32 1"));
+                        self.emit(format!("{cur_len} = load i64, ptr {len_p}"));
+                        let new_len = self.next_reg();
+                        self.emit(format!("{new_len} = sub i64 {cur_len}, 1"));
+                        self.emit_bounds_check(
+                            &new_len,
+                            &cur_len,
+                            "runtime error: cannot pop from empty list (index %lld, length %lld)\n",
+                        );
+                        self.emit(format!("store i64 {new_len}, ptr {len_p}"));
+                        let data_p = self.next_reg();
+                        let elem_p = self.next_reg();
+                        let val = self.next_reg();
+                        self.emit(format!("{data_p} = load ptr, ptr {data_pp}"));
+                        self.emit(format!(
+                            "{elem_p} = getelementptr inbounds {}, ptr {data_p}, i64 {new_len}",
+                            elem.llvm_name()
+                        ));
+                        self.emit(format!("{val} = load {}, ptr {elem_p}", elem.llvm_name()));
+                        return (val, *elem);
+                    }
+                }
+                (String::new(), Type::Void)
             }
-            _ => { fmt.push_str("%p"); args.push(format!("ptr {reg}")); }
+            ExprKind::Call { callee, args } => {
+                // Group constructor
+                if let Some(fields) = self.groups.get(callee).cloned() {
+                    let slot = self.alloc_entry(&format!("%struct.{callee}"));
+                    self.emit(format!("store %struct.{callee} zeroinitializer, ptr {slot}"));
+                    for (idx, arg) in args.iter().enumerate() {
+                        let (v, vt) = self.emit_expr(&arg.value);
+                        let fi = match &arg.name {
+                            Some(n) => fields.iter().position(|f| &f.name == n),
+                            None => Some(idx),
+                        };
+                        if let Some(fi) = fi {
+                            if let Some(field) = fields.get(fi) {
+                                let cv = self.coerce(v, &vt, &field.ty);
+                                let gep = self.next_reg();
+                                self.emit(format!(
+                                    "{gep} = getelementptr inbounds %struct.{callee}, ptr {slot}, i32 0, i32 {fi}"
+                                ));
+                                self.emit(format!("store {} {cv}, ptr {gep}", field.ty.llvm_name()));
+                            }
+                        }
+                    }
+                    let out = self.next_reg();
+                    self.emit(format!("{out} = load %struct.{callee}, ptr {slot}"));
+                    return (out, Type::Group(callee.clone()));
+                }
+
+                // Built-ins
+                if let Some(builtin) = lookup_builtin(callee) {
+                    return self.emit_builtin(builtin, args);
+                }
+
+                // User or external C function call
+                let (params, ret) = self
+                    .fn_sigs
+                    .get(callee)
+                    .cloned()
+                    .unwrap_or((Vec::new(), Type::Void));
+                let mut rendered = Vec::new();
+                for (i, arg) in args.iter().enumerate() {
+                    let (v, vt) = self.emit_expr(&arg.value);
+                    let target = params.get(i).cloned().unwrap_or_else(|| vt.clone());
+                    let cv = self.coerce(v, &vt, &target);
+                    rendered.push(format!("{} {cv}", target.llvm_name()));
+                }
+                if ret == Type::Void {
+                    self.emit(format!("call void @{callee}({})", rendered.join(", ")));
+                    (String::new(), Type::Void)
+                } else {
+                    let r = self.next_reg();
+                    self.emit(format!(
+                        "{r} = call {} @{callee}({})",
+                        ret.llvm_name(),
+                        rendered.join(", ")
+                    ));
+                    (r, ret)
+                }
+            }
         }
     }
 
-    fn emit_cleanup_memory(&mut self) {
-        let slots = self.mem_cleanup.clone();
-        for slot in slots.iter().rev() {
-            let p = self.next_reg();
-            self.body.push(format!("  {p} = load ptr, ptr {slot}"));
-            self.body.push(format!("  call void @free(ptr {p})"));
+    fn emit_builtin(&mut self, builtin: BuiltinKind, args: &[crate::ast::NamedArg]) -> (String, Type) {
+        match builtin {
+            BuiltinKind::WriteFile | BuiltinKind::AppendFile => {
+                self.decls.declare_fopen();
+                self.decls.declare_fputs();
+                self.decls.declare_fclose();
+                let mode_str = if matches!(builtin, BuiltinKind::WriteFile) { "w" } else { "a" };
+                let (path_v, _) = self.emit_expr(&args[0].value);
+                let (text_v, _) = self.emit_expr(&args[1].value);
+                let mode = self.str_ptr(mode_str);
+                let fp = self.next_reg();
+                let is_null = self.next_reg();
+                let ok_lbl = self.next_lbl("file.ok");
+                let err_lbl = self.next_lbl("file.err");
+                let end_lbl = self.next_lbl("file.end");
+                let res_slot = self.alloc_entry("i1");
+
+                self.emit(format!("{fp} = call ptr @fopen(ptr {path_v}, ptr {mode})"));
+                self.emit(format!("{is_null} = icmp eq ptr {fp}, null"));
+                self.emit_cond_br(&is_null, &err_lbl, &ok_lbl);
+
+                self.start_block(&err_lbl);
+                self.emit(format!("store i1 false, ptr {res_slot}"));
+                self.emit_br(&end_lbl);
+
+                self.start_block(&ok_lbl);
+                let p = self.next_reg();
+                let c = self.next_reg();
+                self.emit(format!("{p} = call i32 @fputs(ptr {text_v}, ptr {fp})"));
+                self.emit(format!("{c} = call i32 @fclose(ptr {fp})"));
+                self.emit(format!("store i1 true, ptr {res_slot}"));
+                self.emit_br(&end_lbl);
+
+                self.start_block(&end_lbl);
+                let out = self.next_reg();
+                self.emit(format!("{out} = load i1, ptr {res_slot}"));
+                (out, Type::Bool)
+            }
+            BuiltinKind::ReadFile => {
+                self.decls.declare_fopen();
+                self.decls.declare_fseek();
+                self.decls.declare_ftell();
+                self.decls.declare_fread();
+                self.decls.declare_fclose();
+                self.decls.declare_malloc();
+                self.decls.declare_printf();
+                self.decls.declare_exit();
+                let (path_v, _) = self.emit_expr(&args[0].value);
+                let mode = self.str_ptr("rb");
+                let fp = self.next_reg();
+                let is_null = self.next_reg();
+                let fail_lbl = self.next_lbl("read.fail");
+                let ok_lbl = self.next_lbl("read.ok");
+
+                self.emit(format!("{fp} = call ptr @fopen(ptr {path_v}, ptr {mode})"));
+                self.emit(format!("{is_null} = icmp eq ptr {fp}, null"));
+                self.emit_cond_br(&is_null, &fail_lbl, &ok_lbl);
+
+                self.start_block(&fail_lbl);
+                let fmt = self.str_ptr("runtime error: could not open file '%s'\n");
+                let e = self.next_reg();
+                self.emit(format!("{e} = call i32 (ptr, ...) @printf(ptr {fmt}, ptr {path_v})"));
+                self.emit("call void @exit(i32 1)");
+                self.emit("unreachable");
+                self.terminated = true;
+
+                self.start_block(&ok_lbl);
+                let s1 = self.next_reg();
+                let fsize = self.next_reg();
+                let s2 = self.next_reg();
+                let alloc_sz = self.next_reg();
+                let buf = self.next_reg();
+                let nread = self.next_reg();
+                let nul_p = self.next_reg();
+                let cl = self.next_reg();
+                self.emit(format!("{s1} = call i32 @fseek(ptr {fp}, i64 0, i32 2)"));
+                self.emit(format!("{fsize} = call i64 @ftell(ptr {fp})"));
+                self.emit(format!("{s2} = call i32 @fseek(ptr {fp}, i64 0, i32 0)"));
+                self.emit(format!("{alloc_sz} = add i64 {fsize}, 1"));
+                self.emit(format!("{buf} = call ptr @malloc(i64 {alloc_sz})"));
+                self.emit(format!("{nread} = call i64 @fread(ptr {buf}, i64 1, i64 {fsize}, ptr {fp})"));
+                self.emit(format!("{nul_p} = getelementptr inbounds i8, ptr {buf}, i64 {nread}"));
+                self.emit(format!("store i8 0, ptr {nul_p}"));
+                self.emit(format!("{cl} = call i32 @fclose(ptr {fp})"));
+                (buf, Type::Str)
+            }
+            BuiltinKind::FileExists => {
+                self.decls.declare_fopen();
+                self.decls.declare_fclose();
+                let (path_v, _) = self.emit_expr(&args[0].value);
+                let mode = self.str_ptr("rb");
+                let fp = self.next_reg();
+                let is_null = self.next_reg();
+                let ok_lbl = self.next_lbl("exists.yes");
+                let no_lbl = self.next_lbl("exists.no");
+                let end_lbl = self.next_lbl("exists.end");
+                let res_slot = self.alloc_entry("i1");
+
+                self.emit(format!("{fp} = call ptr @fopen(ptr {path_v}, ptr {mode})"));
+                self.emit(format!("{is_null} = icmp eq ptr {fp}, null"));
+                self.emit_cond_br(&is_null, &no_lbl, &ok_lbl);
+
+                self.start_block(&no_lbl);
+                self.emit(format!("store i1 false, ptr {res_slot}"));
+                self.emit_br(&end_lbl);
+
+                self.start_block(&ok_lbl);
+                let cl = self.next_reg();
+                self.emit(format!("{cl} = call i32 @fclose(ptr {fp})"));
+                self.emit(format!("store i1 true, ptr {res_slot}"));
+                self.emit_br(&end_lbl);
+
+                self.start_block(&end_lbl);
+                let out = self.next_reg();
+                self.emit(format!("{out} = load i1, ptr {res_slot}"));
+                (out, Type::Bool)
+            }
+            BuiltinKind::ToInt => {
+                let (v, t) = self.emit_expr(&args[0].value);
+                if t == Type::Str {
+                    self.decls.declare_strtoll();
+                    let r = self.next_reg();
+                    self.emit(format!("{r} = call i64 @strtoll(ptr {v}, ptr null, i32 10)"));
+                    (r, Type::Int64)
+                } else {
+                    (self.coerce(v, &t, &Type::Int64), Type::Int64)
+                }
+            }
+            BuiltinKind::ToFloat => {
+                let (v, t) = self.emit_expr(&args[0].value);
+                if t == Type::Str {
+                    self.decls.declare_strtod();
+                    let r = self.next_reg();
+                    self.emit(format!("{r} = call double @strtod(ptr {v}, ptr null)"));
+                    (r, Type::Float64)
+                } else {
+                    (self.coerce(v, &t, &Type::Float64), Type::Float64)
+                }
+            }
+            BuiltinKind::ToStr => {
+                let (v, t) = self.emit_expr(&args[0].value);
+                (self.emit_to_str(v, &t), Type::Str)
+            }
+            BuiltinKind::Abs => {
+                let (v, t) = self.emit_expr(&args[0].value);
+                if t.is_unsigned_int() {
+                    return (v, t);
+                }
+                let neg = self.next_reg();
+                let is_neg = self.next_reg();
+                let res = self.next_reg();
+                if t.is_float() {
+                    self.emit(format!("{neg} = fneg {} {v}", t.llvm_name()));
+                    self.emit(format!("{is_neg} = fcmp olt {} {v}, 0.0", t.llvm_name()));
+                } else {
+                    self.emit(format!("{neg} = sub {} 0, {v}", t.llvm_name()));
+                    self.emit(format!("{is_neg} = icmp slt {} {v}, 0", t.llvm_name()));
+                }
+                self.emit(format!("{res} = select i1 {is_neg}, {} {neg}, {} {v}", t.llvm_name(), t.llvm_name()));
+                (res, t)
+            }
+            BuiltinKind::Min | BuiltinKind::Max => {
+                let (av, at) = self.emit_expr(&args[0].value);
+                let (bv, bt) = self.emit_expr(&args[1].value);
+                let common = promote_numeric(&at, &bt);
+                let a = self.coerce(av, &at, &common);
+                let b = self.coerce(bv, &bt, &common);
+                let cmp = self.next_reg();
+                let res = self.next_reg();
+                let want_min = matches!(builtin, BuiltinKind::Min);
+                let cond = if common.is_float() {
+                    let p = if want_min { "olt" } else { "ogt" };
+                    format!("fcmp {p} {} {a}, {b}", common.llvm_name())
+                } else if common.is_unsigned_int() {
+                    let p = if want_min { "ult" } else { "ugt" };
+                    format!("icmp {p} {} {a}, {b}", common.llvm_name())
+                } else {
+                    let p = if want_min { "slt" } else { "sgt" };
+                    format!("icmp {p} {} {a}, {b}", common.llvm_name())
+                };
+                self.emit(format!("{cmp} = {cond}"));
+                self.emit(format!("{res} = select i1 {cmp}, {} {a}, {} {b}", common.llvm_name(), common.llvm_name()));
+                (res, common)
+            }
+            BuiltinKind::Exit => {
+                self.decls.declare_exit();
+                let (v, t) = self.emit_expr(&args[0].value);
+                let c32 = self.coerce(v, &t, &Type::Int32);
+                self.emit(format!("call void @exit(i32 {c32})"));
+                self.emit("unreachable");
+                self.terminated = true;
+                (String::new(), Type::Void)
+            }
+            BuiltinKind::TimeMs => {
+                self.decls.declare_time();
+                let secs = self.next_reg();
+                let ms = self.next_reg();
+                self.emit(format!("{secs} = call i64 @time(ptr null)"));
+                self.emit(format!("{ms} = mul i64 {secs}, 1000"));
+                (ms, Type::Int64)
+            }
         }
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt) {
-        if self.terminated { return; }
+        if self.terminated {
+            return;
+        }
         match &stmt.kind {
-            StmtKind::Group { .. } | StmtKind::Fn { .. } | StmtKind::Use(_) | StmtKind::Link(_) | StmtKind::External { .. } => {}
-            StmtKind::Var { name, annotation, value } => {
+            StmtKind::Use(_) | StmtKind::Link(_) | StmtKind::External { .. } | StmtKind::Group { .. } | StmtKind::Fn { .. } => {}
+            StmtKind::Let { name, is_const, annotation, value } => {
                 let (v, vt) = self.emit_expr(value);
-                if annotation.is_none() {
-                    if let Some((ptr, existing_ty)) = self.lookup(name) {
-                        let cv = self.coerce(v, &vt, &existing_ty);
-                        self.body.push(format!("  store {} {cv}, ptr {ptr}", existing_ty.llvm_name()));
+                let ty = annotation.clone().unwrap_or_else(|| vt.clone());
+                let cv = self.coerce(v, &vt, &ty);
+                if *is_const && self.in_main {
+                    if let Some((gname, _)) = self.global_consts.get(name).cloned() {
+                        self.emit(format!("store {} {cv}, ptr {gname}", ty.llvm_name()));
                         return;
                     }
                 }
-                let ty = annotation.clone().unwrap_or_else(|| vt.clone());
-                let cv = self.coerce(v, &vt, &ty);
-                let ptr = self.next_reg();
-                self.body.push(format!("  {ptr} = alloca {}", ty.llvm_name()));
-                self.body.push(format!("  store {} {cv}, ptr {ptr}", ty.llvm_name()));
-                self.scopes.last_mut().unwrap().insert(name.clone(), Slot { ptr, ty });
+                let slot = self.alloc_entry(&ty.llvm_name());
+                self.emit(format!("store {} {cv}, ptr {slot}", ty.llvm_name()));
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(name.clone(), Slot { ptr: slot, ty });
+                }
             }
             StmtKind::Assign { target, op, value } => {
                 let (rv, rt) = self.emit_expr(value);
-                let ptr_info = match target {
-                    AssignTarget::Ident(n) => self.lookup(n).map(|(p, t)| (p, t, false)),
-                    AssignTarget::Field { target, field } => {
-                        let e = Expr { kind: ExprKind::Field { target: Box::new(target.clone()), field: field.clone() }, line: stmt.line, col: stmt.col };
-                        self.emit_expr_ptr(&e)
-                    }
-                    AssignTarget::Index { target, index } => {
-                        let e = Expr { kind: ExprKind::Index { target: Box::new(target.clone()), index: Box::new(index.clone()) }, line: stmt.line, col: stmt.col };
-                        self.emit_expr_ptr(&e)
-                    }
-                    AssignTarget::ValueAt(ptr_expr) => {
-                        let (p_reg, pt) = self.emit_expr(ptr_expr);
-                        match pt {
-                            Type::Ptr(inner) => Some((p_reg, *inner, false)),
-                            Type::RawPtr | Type::Mem => Some((p_reg, Type::Int64, true)),
-                            _ => None,
+                if matches!(op, AssignOp::Assign) {
+                    if let AssignTarget::Ident(name) = target {
+                        if let Some(existing) = self.lookup(name) {
+                            let cv = self.coerce(rv, &rt, &existing.ty);
+                            self.emit(format!("store {} {cv}, ptr {}", existing.ty.llvm_name(), existing.ptr));
+                        } else {
+                            let slot = self.alloc_entry(&rt.llvm_name());
+                            self.emit(format!("store {} {rv}, ptr {slot}", rt.llvm_name()));
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.insert(name.clone(), Slot { ptr: slot, ty: rt });
+                            }
                         }
+                        return;
                     }
+                }
+
+                let expr_target = match target {
+                    AssignTarget::Ident(n) => Expr { kind: ExprKind::Ident(n.clone()), span: stmt.span.clone() },
+                    AssignTarget::Field { target: b, field } => Expr {
+                        kind: ExprKind::Field { target: Box::new(b.clone()), field: field.clone() },
+                        span: stmt.span.clone(),
+                    },
+                    AssignTarget::Index { target: b, index } => Expr {
+                        kind: ExprKind::Index { target: Box::new(b.clone()), index: Box::new(index.clone()) },
+                        span: stmt.span.clone(),
+                    },
+                    AssignTarget::ValueAt(p) => Expr {
+                        kind: ExprKind::ValueAt(Box::new(p.clone())),
+                        span: stmt.span.clone(),
+                    },
                 };
-                let Some((ptr, ty, is_byte)) = ptr_info else { return; };
+
+                let Some((ptr, ty, is_byte)) = self.emit_lvalue_ptr(&expr_target) else {
+                    return;
+                };
+
                 if is_byte {
-                    let next_v = if op == "=" {
+                    let next_v = if matches!(op, AssignOp::Assign) {
                         self.coerce(rv, &rt, &Type::Int64)
                     } else {
-                        let raw = self.next_reg();
-                        let cur = self.next_reg();
-                        let res = self.next_reg();
-                        let cr = self.coerce(rv, &rt, &Type::Int64);
-                        let instr = match op.as_str() { "+=" => "add", "-=" => "sub", "*=" => "mul", _ => "sdiv" };
-                        self.body.push(format!("  {raw} = load i8, ptr {ptr}"));
-                        self.body.push(format!("  {cur} = zext i8 {raw} to i64"));
-                        self.body.push(format!("  {res} = {instr} i64 {cur}, {cr}"));
-                        res
+                        let old_b = self.next_reg();
+                        let old_z = self.next_reg();
+                        self.emit(format!("{old_b} = load i8, ptr {ptr}"));
+                        self.emit(format!("{old_z} = zext i8 {old_b} to i64"));
+                        let bop = match op {
+                            AssignOp::AddAssign => BinaryOp::Add,
+                            AssignOp::SubAssign => BinaryOp::Sub,
+                            AssignOp::MulAssign => BinaryOp::Mul,
+                            _ => BinaryOp::Div,
+                        };
+                        let (res, res_t) = self.emit_binary_op(&bop, old_z, &Type::Int64, rv, &rt);
+                        self.coerce(res, &res_t, &Type::Int64)
                     };
-                    let b = self.next_reg();
-                    self.body.push(format!("  {b} = trunc i64 {next_v} to i8"));
-                    self.body.push(format!("  store i8 {b}, ptr {ptr}"));
-                    return;
-                }
-                let lt = ty.llvm_name();
-                if op == "=" {
-                    let cv = self.coerce(rv, &rt, &ty);
-                    self.body.push(format!("  store {lt} {cv}, ptr {ptr}"));
-                    return;
-                }
-                let cur = self.next_reg();
-                let res = self.next_reg();
-                let cr = self.coerce(rv, &rt, &ty);
-                let instr = match (ty.is_float(), op.as_str()) {
-                    (true, "+=") => "fadd", (true, "-=") => "fsub", (true, "*=") => "fmul", (true, _) => "fdiv",
-                    (false, "+=") => "add", (false, "-=") => "sub", (false, "*=") => "mul", (false, _) => "sdiv",
-                };
-                self.body.push(format!("  {cur} = load {lt}, ptr {ptr}"));
-                self.body.push(format!("  {res} = {instr} {lt} {cur}, {cr}"));
-                self.body.push(format!("  store {lt} {res}, ptr {ptr}"));
-            }
-            StmtKind::Memory { size, name, body } => {
-                self.uses_memory = true;
-                let (sv, st) = self.emit_expr(size);
-                let s64 = self.coerce(sv, &st, &Type::Int64);
-                let mem_ptr = self.next_reg();
-                let slot = self.next_reg();
-                self.body.push(format!("  {mem_ptr} = call ptr @calloc(i64 1, i64 {s64})"));
-                self.body.push(format!("  {slot} = alloca ptr"));
-                self.body.push(format!("  store ptr {mem_ptr}, ptr {slot}"));
-                let mut scope = HashMap::new();
-                scope.insert(name.clone(), Slot { ptr: slot.clone(), ty: Type::Mem });
-                self.scopes.push(scope);
-                self.mem_cleanup.push(slot.clone());
-                for s in body { self.emit_stmt(s); }
-                self.mem_cleanup.pop();
-                self.scopes.pop();
-                if !self.terminated {
-                    let fp = self.next_reg();
-                    self.body.push(format!("  {fp} = load ptr, ptr {slot}"));
-                    self.body.push(format!("  call void @free(ptr {fp})"));
-                }
-            }
-            StmtKind::Repeat { variable, iterable, body } => {
-                self.uses_list = true;
-                let (list_reg, list_ty) = self.emit_expr(iterable);
-                let elem_ty = match list_ty {
-                    Type::List(e) => *e,
-                    _ => Type::Int64,
-                };
-                let elem_llvm = elem_ty.llvm_name();
-                let idx_slot = self.next_reg();
-                self.body.push(format!("  {idx_slot} = alloca i64"));
-                self.body.push(format!("  store i64 0, ptr {idx_slot}"));
-                let cond_lbl = self.next_lbl("repeat.cond");
-                let body_lbl = self.next_lbl("repeat.body");
-                let step_lbl = self.next_lbl("repeat.step");
-                let end_lbl = self.next_lbl("repeat.end");
-                self.body.push(format!("  br label %{cond_lbl}"));
-                self.body.push(format!("{cond_lbl}:"));
-                let idx = self.next_reg();
-                let len_p = self.next_reg();
-                let len = self.next_reg();
-                let cmp = self.next_reg();
-                self.body.push(format!("  {idx} = load i64, ptr {idx_slot}"));
-                self.body.push(format!("  {len_p} = getelementptr inbounds %IList, ptr {list_reg}, i32 0, i32 1"));
-                self.body.push(format!("  {len} = load i64, ptr {len_p}"));
-                self.body.push(format!("  {cmp} = icmp slt i64 {idx}, {len}"));
-                self.body.push(format!("  br i1 {cmp}, label %{body_lbl}, label %{end_lbl}"));
-                self.body.push(format!("{body_lbl}:"));
-                self.terminated = false;
-                let data_pp = self.next_reg();
-                let data_p = self.next_reg();
-                let elem_p = self.next_reg();
-                let elem_v = self.next_reg();
-                let item_slot = self.next_reg();
-                self.body.push(format!("  {data_pp} = getelementptr inbounds %IList, ptr {list_reg}, i32 0, i32 0"));
-                self.body.push(format!("  {data_p} = load ptr, ptr {data_pp}"));
-                self.body.push(format!("  {elem_p} = getelementptr inbounds {elem_llvm}, ptr {data_p}, i64 {idx}"));
-                self.body.push(format!("  {elem_v} = load {elem_llvm}, ptr {elem_p}"));
-                self.body.push(format!("  {item_slot} = alloca {elem_llvm}"));
-                self.body.push(format!("  store {elem_llvm} {elem_v}, ptr {item_slot}"));
-                let mut scope = HashMap::new();
-                scope.insert(variable.clone(), Slot { ptr: item_slot, ty: elem_ty });
-                self.scopes.push(scope);
-                for s in body { self.emit_stmt(s); }
-                self.scopes.pop();
-                if !self.terminated { self.body.push(format!("  br label %{step_lbl}")); }
-                self.body.push(format!("{step_lbl}:"));
-                let c2 = self.next_reg();
-                let n2 = self.next_reg();
-                self.body.push(format!("  {c2} = load i64, ptr {idx_slot}"));
-                self.body.push(format!("  {n2} = add i64 {c2}, 1"));
-                self.body.push(format!("  store i64 {n2}, ptr {idx_slot}"));
-                self.body.push(format!("  br label %{cond_lbl}"));
-                self.body.push(format!("{end_lbl}:"));
-                self.terminated = false;
-            }
-            StmtKind::Say(e) => self.emit_say(e),
-            StmtKind::Return(opt) => {
-                // Evaluate the return expression before freeing scoped memory to avoid use-after-free.
-                let ret_val = opt.as_ref().map(|e| self.emit_expr(e));
-                self.emit_cleanup_memory();
-                if self.in_main {
-                    self.body.push("  ret i32 0".to_string());
+                    let trunc = self.next_reg();
+                    self.emit(format!("{trunc} = trunc i64 {next_v} to i8"));
+                    self.emit(format!("store i8 {trunc}, ptr {ptr}"));
                 } else {
-                    match ret_val {
-                        Some((v, ty)) => {
-                            let target = self.current_ret.clone();
-                            let cv = if target != Type::Void { self.coerce(v, &ty, &target) } else { v };
-                            let rty = if target != Type::Void { target } else { ty };
-                            self.body.push(format!("  ret {} {cv}", rty.llvm_name()));
-                        }
-                        None => self.body.push("  ret void".to_string()),
-                    }
+                    let final_v = if matches!(op, AssignOp::Assign) {
+                        self.coerce(rv, &rt, &ty)
+                    } else {
+                        let old_v = self.next_reg();
+                        self.emit(format!("{old_v} = load {}, ptr {ptr}", ty.llvm_name()));
+                        let bop = match op {
+                            AssignOp::AddAssign => BinaryOp::Add,
+                            AssignOp::SubAssign => BinaryOp::Sub,
+                            AssignOp::MulAssign => BinaryOp::Mul,
+                            _ => BinaryOp::Div,
+                        };
+                        let (res, res_t) = self.emit_binary_op(&bop, old_v, &ty, rv, &rt);
+                        self.coerce(res, &res_t, &ty)
+                    };
+                    self.emit(format!("store {} {final_v}, ptr {ptr}", ty.llvm_name()));
                 }
-                self.terminated = true;
             }
-            StmtKind::If { condition, then_body, elifs, else_body } => {
-                let end_lbl = self.next_lbl("if.end");
-                let mut branches: Vec<(&Expr, &[Stmt])> = vec![(condition, then_body)];
-                for (c, b) in elifs { branches.push((c, b)); }
-                for (i, (cond, b)) in branches.iter().enumerate() {
-                    let (cr, _) = self.emit_expr(cond);
-                    let then_lbl = self.next_lbl("if.then");
-                    let next_lbl = if i + 1 == branches.len() && else_body.is_empty() { end_lbl.clone() } else { self.next_lbl("if.next") };
-                    self.body.push(format!("  br i1 {cr}, label %{then_lbl}, label %{next_lbl}"));
-                    self.body.push(format!("{then_lbl}:"));
-                    self.terminated = false;
-                    for s in *b { self.emit_stmt(s); }
-                    if !self.terminated { self.body.push(format!("  br label %{end_lbl}")); }
-                    if next_lbl != end_lbl {
-                        self.body.push(format!("{next_lbl}:"));
-                        self.terminated = false;
+            StmtKind::Say(expr) => self.emit_say(expr),
+            StmtKind::Give(opt) => {
+                // Evaluate return expression BEFORE freeing any scoped memory blocks!
+                let ret_line = match opt {
+                    Some(e) => {
+                        let (v, t) = self.emit_expr(e);
+                        let cv = self.coerce(v, &t, &self.current_ret.clone());
+                        format!("ret {} {cv}", self.current_ret.llvm_name())
                     }
+                    None => {
+                        if self.in_main {
+                            "ret i32 0".to_string()
+                        } else {
+                            "ret void".to_string()
+                        }
+                    }
+                };
+                self.free_mem_from_depth(0);
+                self.emit_ret(ret_line);
+            }
+            StmtKind::Break => {
+                if let Some(target) = self.loop_stack.last().cloned() {
+                    self.free_mem_from_depth(target.depth);
+                    self.emit_br(&target.end_lbl);
                 }
+            }
+            StmtKind::Continue => {
+                if let Some(target) = self.loop_stack.last().cloned() {
+                    self.free_mem_from_depth(target.depth);
+                    self.emit_br(&target.cond_lbl);
+                }
+            }
+            StmtKind::If { condition, then_body, else_ifs, else_body } => {
+                let end_lbl = self.next_lbl("if.end");
+                let (cond_v, _) = self.emit_expr(condition);
+                let then_lbl = self.next_lbl("if.then");
+                let mut next_lbl = if !else_ifs.is_empty() || !else_body.is_empty() {
+                    self.next_lbl("if.next")
+                } else {
+                    end_lbl.clone()
+                };
+                self.emit_cond_br(&cond_v, &then_lbl, &next_lbl);
+
+                self.start_block(&then_lbl);
+                self.push_scope();
+                for s in then_body {
+                    self.emit_stmt(s);
+                }
+                self.pop_scope();
+                self.emit_br(&end_lbl);
+
+                for (idx, (ec, eb)) in else_ifs.iter().enumerate() {
+                    self.start_block(&next_lbl);
+                    let (ev, _) = self.emit_expr(ec);
+                    let el_then = self.next_lbl("elif.then");
+                    let has_more = idx + 1 < else_ifs.len() || !else_body.is_empty();
+                    next_lbl = if has_more {
+                        self.next_lbl("if.next")
+                    } else {
+                        end_lbl.clone()
+                    };
+                    self.emit_cond_br(&ev, &el_then, &next_lbl);
+
+                    self.start_block(&el_then);
+                    self.push_scope();
+                    for s in eb {
+                        self.emit_stmt(s);
+                    }
+                    self.pop_scope();
+                    self.emit_br(&end_lbl);
+                }
+
                 if !else_body.is_empty() {
-                    for s in else_body { self.emit_stmt(s); }
-                    if !self.terminated { self.body.push(format!("  br label %{end_lbl}")); }
+                    self.start_block(&next_lbl);
+                    self.push_scope();
+                    for s in else_body {
+                        self.emit_stmt(s);
+                    }
+                    self.pop_scope();
+                    self.emit_br(&end_lbl);
                 }
-                self.body.push(format!("{end_lbl}:"));
-                self.terminated = false;
+
+                self.start_block(&end_lbl);
             }
             StmtKind::While { condition, body } => {
                 let cond_lbl = self.next_lbl("while.cond");
                 let body_lbl = self.next_lbl("while.body");
                 let end_lbl = self.next_lbl("while.end");
-                self.body.push(format!("  br label %{cond_lbl}"));
-                self.body.push(format!("{cond_lbl}:"));
-                self.terminated = false;
-                let (cr, _) = self.emit_expr(condition);
-                self.body.push(format!("  br i1 {cr}, label %{body_lbl}, label %{end_lbl}"));
-                self.body.push(format!("{body_lbl}:"));
-                self.terminated = false;
-                for s in body { self.emit_stmt(s); }
-                if !self.terminated { self.body.push(format!("  br label %{cond_lbl}")); }
-                self.body.push(format!("{end_lbl}:"));
-                self.terminated = false;
+                let depth = self.loop_stack.len() + 1;
+
+                self.emit_br(&cond_lbl);
+                self.start_block(&cond_lbl);
+                let (cv, _) = self.emit_expr(condition);
+                self.emit_cond_br(&cv, &body_lbl, &end_lbl);
+
+                self.start_block(&body_lbl);
+                self.loop_stack.push(LoopTarget {
+                    cond_lbl: cond_lbl.clone(),
+                    end_lbl: end_lbl.clone(),
+                    depth,
+                });
+                self.push_scope();
+                for s in body {
+                    self.emit_stmt(s);
+                }
+                self.pop_scope();
+                self.loop_stack.pop();
+                self.emit_br(&cond_lbl);
+
+                self.start_block(&end_lbl);
             }
-            StmtKind::For { variable, start, end, inclusive, body } => {
-                let (sv, st) = self.emit_expr(start);
-                let (ev, et) = self.emit_expr(end);
-                let sc = self.coerce(sv, &st, &Type::Int64);
-                let ec = self.coerce(ev, &et, &Type::Int64);
-                let ptr = self.next_reg();
-                self.body.push(format!("  {ptr} = alloca i64"));
-                self.body.push(format!("  store i64 {sc}, ptr {ptr}"));
-                let cond_lbl = self.next_lbl("for.cond");
-                let body_lbl = self.next_lbl("for.body");
-                let step_lbl = self.next_lbl("for.step");
-                let end_lbl = self.next_lbl("for.end");
-                self.body.push(format!("  br label %{cond_lbl}"));
-                self.body.push(format!("{cond_lbl}:"));
-                let cur = self.next_reg();
-                let cmp = self.next_reg();
-                let pred = if *inclusive { "sle" } else { "slt" };
-                self.body.push(format!("  {cur} = load i64, ptr {ptr}"));
-                self.body.push(format!("  {cmp} = icmp {pred} i64 {cur}, {ec}"));
-                self.body.push(format!("  br i1 {cmp}, label %{body_lbl}, label %{end_lbl}"));
-                self.body.push(format!("{body_lbl}:"));
-                self.terminated = false;
-                let mut scope = HashMap::new();
-                scope.insert(variable.clone(), Slot { ptr: ptr.clone(), ty: Type::Int64 });
-                self.scopes.push(scope);
-                for s in body { self.emit_stmt(s); }
-                self.scopes.pop();
-                if !self.terminated { self.body.push(format!("  br label %{step_lbl}")); }
-                self.body.push(format!("{step_lbl}:"));
-                let cur2 = self.next_reg();
-                let next = self.next_reg();
-                self.body.push(format!("  {cur2} = load i64, ptr {ptr}"));
-                self.body.push(format!("  {next} = add i64 {cur2}, 1"));
-                self.body.push(format!("  store i64 {next}, ptr {ptr}"));
-                self.body.push(format!("  br label %{cond_lbl}"));
-                self.body.push(format!("{end_lbl}:"));
-                self.terminated = false;
+            StmtKind::Repeat { kind, body } => {
+                let depth = self.loop_stack.len() + 1;
+                match kind {
+                    RepeatKind::Times { count } => {
+                        let (cv, ct) = self.emit_expr(count);
+                        let limit = self.coerce(cv, &ct, &Type::Int64);
+                        let idx_slot = self.alloc_entry("i64");
+                        self.emit(format!("store i64 0, ptr {idx_slot}"));
+                        let cond_lbl = self.next_lbl("rep.cond");
+                        let body_lbl = self.next_lbl("rep.body");
+                        let inc_lbl = self.next_lbl("rep.inc");
+                        let end_lbl = self.next_lbl("rep.end");
+
+                        self.emit_br(&cond_lbl);
+                        self.start_block(&cond_lbl);
+                        let cur = self.next_reg();
+                        let cmp = self.next_reg();
+                        self.emit(format!("{cur} = load i64, ptr {idx_slot}"));
+                        self.emit(format!("{cmp} = icmp slt i64 {cur}, {limit}"));
+                        self.emit_cond_br(&cmp, &body_lbl, &end_lbl);
+
+                        self.start_block(&body_lbl);
+                        self.loop_stack.push(LoopTarget {
+                            cond_lbl: inc_lbl.clone(),
+                            end_lbl: end_lbl.clone(),
+                            depth,
+                        });
+                        self.push_scope();
+                        for s in body {
+                            self.emit_stmt(s);
+                        }
+                        self.pop_scope();
+                        self.loop_stack.pop();
+                        self.emit_br(&inc_lbl);
+
+                        self.start_block(&inc_lbl);
+                        let cur2 = self.next_reg();
+                        let next = self.next_reg();
+                        self.emit(format!("{cur2} = load i64, ptr {idx_slot}"));
+                        self.emit(format!("{next} = add i64 {cur2}, 1"));
+                        self.emit(format!("store i64 {next}, ptr {idx_slot}"));
+                        self.emit_br(&cond_lbl);
+
+                        self.start_block(&end_lbl);
+                    }
+                    RepeatKind::Range { var, start, end } => {
+                        let (sv, st) = self.emit_expr(start);
+                        let (ev, et) = self.emit_expr(end);
+                        let s64 = self.coerce(sv, &st, &Type::Int64);
+                        let e64 = self.coerce(ev, &et, &Type::Int64);
+                        let var_slot = self.alloc_entry("i64");
+                        self.emit(format!("store i64 {s64}, ptr {var_slot}"));
+
+                        let cond_lbl = self.next_lbl("range.cond");
+                        let body_lbl = self.next_lbl("range.body");
+                        let inc_lbl = self.next_lbl("range.inc");
+                        let end_lbl = self.next_lbl("range.end");
+
+                        self.emit_br(&cond_lbl);
+                        self.start_block(&cond_lbl);
+                        let cur = self.next_reg();
+                        let cmp = self.next_reg();
+                        self.emit(format!("{cur} = load i64, ptr {var_slot}"));
+                        self.emit(format!("{cmp} = icmp sle i64 {cur}, {e64}"));
+                        self.emit_cond_br(&cmp, &body_lbl, &end_lbl);
+
+                        self.start_block(&body_lbl);
+                        self.loop_stack.push(LoopTarget {
+                            cond_lbl: inc_lbl.clone(),
+                            end_lbl: end_lbl.clone(),
+                            depth,
+                        });
+                        self.push_scope();
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.insert(var.clone(), Slot { ptr: var_slot.clone(), ty: Type::Int64 });
+                        }
+                        for s in body {
+                            self.emit_stmt(s);
+                        }
+                        self.pop_scope();
+                        self.loop_stack.pop();
+                        self.emit_br(&inc_lbl);
+
+                        self.start_block(&inc_lbl);
+                        let cur2 = self.next_reg();
+                        let next = self.next_reg();
+                        self.emit(format!("{cur2} = load i64, ptr {var_slot}"));
+                        self.emit(format!("{next} = add i64 {cur2}, 1"));
+                        self.emit(format!("store i64 {next}, ptr {var_slot}"));
+                        self.emit_br(&cond_lbl);
+
+                        self.start_block(&end_lbl);
+                    }
+                    RepeatKind::In { var, iterable } => {
+                        let (list_ptr, list_ty) = self.emit_expr_or_slot(iterable);
+                        let elem_ty = match list_ty {
+                            Type::List(e) => *e,
+                            _ => Type::Int64,
+                        };
+                        let idx_slot = self.alloc_entry("i64");
+                        let var_slot = self.alloc_entry(&elem_ty.llvm_name());
+                        self.emit(format!("store i64 0, ptr {idx_slot}"));
+
+                        let cond_lbl = self.next_lbl("iter.cond");
+                        let body_lbl = self.next_lbl("iter.body");
+                        let inc_lbl = self.next_lbl("iter.inc");
+                        let end_lbl = self.next_lbl("iter.end");
+
+                        self.emit_br(&cond_lbl);
+                        self.start_block(&cond_lbl);
+                        let len_p = self.next_reg();
+                        let len_v = self.next_reg();
+                        let idx_v = self.next_reg();
+                        let cmp = self.next_reg();
+                        self.emit(format!("{len_p} = getelementptr inbounds %struct.IList, ptr {list_ptr}, i32 0, i32 1"));
+                        self.emit(format!("{len_v} = load i64, ptr {len_p}"));
+                        self.emit(format!("{idx_v} = load i64, ptr {idx_slot}"));
+                        self.emit(format!("{cmp} = icmp slt i64 {idx_v}, {len_v}"));
+                        self.emit_cond_br(&cmp, &body_lbl, &end_lbl);
+
+                        self.start_block(&body_lbl);
+                        let data_pp = self.next_reg();
+                        let data_p = self.next_reg();
+                        let elem_p = self.next_reg();
+                        let elem_v = self.next_reg();
+                        self.emit(format!("{data_pp} = getelementptr inbounds %struct.IList, ptr {list_ptr}, i32 0, i32 0"));
+                        self.emit(format!("{data_p} = load ptr, ptr {data_pp}"));
+                        self.emit(format!(
+                            "{elem_p} = getelementptr inbounds {}, ptr {data_p}, i64 {idx_v}",
+                            elem_ty.llvm_name()
+                        ));
+                        self.emit(format!("{elem_v} = load {}, ptr {elem_p}", elem_ty.llvm_name()));
+                        self.emit(format!("store {} {elem_v}, ptr {var_slot}", elem_ty.llvm_name()));
+
+                        self.loop_stack.push(LoopTarget {
+                            cond_lbl: inc_lbl.clone(),
+                            end_lbl: end_lbl.clone(),
+                            depth,
+                        });
+                        self.push_scope();
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.insert(var.clone(), Slot { ptr: var_slot.clone(), ty: elem_ty });
+                        }
+                        for s in body {
+                            self.emit_stmt(s);
+                        }
+                        self.pop_scope();
+                        self.loop_stack.pop();
+                        self.emit_br(&inc_lbl);
+
+                        self.start_block(&inc_lbl);
+                        let idx2 = self.next_reg();
+                        let next = self.next_reg();
+                        self.emit(format!("{idx2} = load i64, ptr {idx_slot}"));
+                        self.emit(format!("{next} = add i64 {idx2}, 1"));
+                        self.emit(format!("store i64 {next}, ptr {idx_slot}"));
+                        self.emit_br(&cond_lbl);
+
+                        self.start_block(&end_lbl);
+                    }
+                }
             }
-            StmtKind::Expr(e) => { self.emit_expr(e); }
+            StmtKind::Memory { size, name, body } => {
+                self.decls.declare_calloc();
+                self.decls.declare_free();
+                let (sv, st) = self.emit_expr(size);
+                let sz64 = self.coerce(sv, &st, &Type::Int64);
+                let raw_ptr = self.next_reg();
+                self.emit(format!("{raw_ptr} = call ptr @calloc(i64 {sz64}, i64 1)"));
+                let slot = self.alloc_entry("ptr");
+                self.emit(format!("store ptr {raw_ptr}, ptr {slot}"));
+
+                let cur_loop_depth = self.loop_stack.len();
+                self.mem_stack.push(MemGuard {
+                    ptr_reg: raw_ptr.clone(),
+                    loop_depth: cur_loop_depth,
+                });
+                self.push_scope();
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(name.clone(), Slot { ptr: slot, ty: Type::Mem });
+                }
+                for s in body {
+                    self.emit_stmt(s);
+                }
+                self.pop_scope();
+                self.mem_stack.pop();
+                if !self.terminated {
+                    self.emit(format!("call void @free(ptr {raw_ptr})"));
+                }
+            }
+            StmtKind::Expr(e) => {
+                self.emit_expr(e);
+            }
         }
+    }
+
+    fn infer_const_type(&self, expr: &Expr) -> Type {
+        match &expr.kind {
+            ExprKind::Int(_) => Type::Int64,
+            ExprKind::Float(_) => Type::Float64,
+            ExprKind::Bool(_) => Type::Bool,
+            ExprKind::Null => Type::RawPtr,
+            ExprKind::Str(_) | ExprKind::Interp(_) => Type::Str,
+            ExprKind::Cast { target, .. } => target.clone(),
+            ExprKind::Sizeof(_) => Type::Int64,
+            ExprKind::Ident(name) => self
+                .global_consts
+                .get(name)
+                .map(|(_, t)| t.clone())
+                .unwrap_or(Type::Int64),
+            ExprKind::Binary { op, left, right } => match op {
+                BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte | BinaryOp::And | BinaryOp::Or => Type::Bool,
+                BinaryOp::Add => {
+                    let lt = self.infer_const_type(left);
+                    let rt = self.infer_const_type(right);
+                    if lt == Type::Str && rt == Type::Str {
+                        Type::Str
+                    } else if lt.is_numeric() && rt.is_numeric() {
+                        promote_numeric(&lt, &rt)
+                    } else {
+                        Type::Int64
+                    }
+                }
+                _ => {
+                    let lt = self.infer_const_type(left);
+                    let rt = self.infer_const_type(right);
+                    if lt.is_numeric() && rt.is_numeric() {
+                        promote_numeric(&lt, &rt)
+                    } else {
+                        Type::Int64
+                    }
+                }
+            },
+            _ => Type::Int64,
+        }
+    }
+
+    fn finish_function(&mut self, header: String) {
+        let mut lines = Vec::new();
+        lines.push(format!("{header} {{"));
+        lines.push("entry:".to_string());
+        lines.extend(self.entry_allocas.drain(..));
+        lines.extend(self.body.drain(..));
+        lines.push("}".to_string());
+        self.functions.push(lines.join("\n"));
     }
 }
 
 pub fn emit_llvm_ir(program: &Program) -> String {
-    let mut em = Emitter {
-        type_defs: Vec::new(),
-        globals: Vec::new(),
-        functions: Vec::new(),
-        body: Vec::new(),
-        scopes: Vec::new(),
-        mem_cleanup: Vec::new(),
-        groups: HashMap::new(),
-        fn_sigs: HashMap::new(),
-        current_ret: Type::Void,
-        in_main: false,
-        str_id: 0,
-        reg_id: 0,
-        lbl_id: 0,
-        terminated: false,
-        uses_list: false,
-        uses_malloc: false,
-        uses_memory: false,
-        uses_ask: false,
-        uses_file_io: false,
-    };
+    let mut em = Emitter::new();
 
-    let mut external_decls: Vec<(String, Vec<Type>, Type)> = Vec::new();
+    // Pass 1: register groups, functions, externals, and top-level const globals.
     for stmt in &program.statements {
         match &stmt.kind {
             StmtKind::Group { name, fields } => {
                 em.groups.insert(name.clone(), fields.clone());
-                let field_types = fields.iter().map(|f| f.ty.llvm_name()).collect::<Vec<_>>().join(", ");
-                em.type_defs.push(format!("%{name} = type {{ {field_types} }}"));
             }
             StmtKind::Fn { name, params, return_type, .. } => {
-                em.fn_sigs.insert(name.clone(), (params.iter().map(|p| p.ty.clone()).collect(), return_type.clone()));
+                em.fn_sigs.insert(
+                    name.clone(),
+                    (params.iter().map(|p| p.ty.clone()).collect(), return_type.clone()),
+                );
             }
             StmtKind::External { name, params, return_type } => {
                 let ptypes: Vec<Type> = params.iter().map(|p| p.ty.clone()).collect();
-                em.fn_sigs.insert(name.clone(), (ptypes.clone(), return_type.clone()));
-                external_decls.push((name.clone(), ptypes, return_type.clone()));
+                let llvm_params = ptypes
+                    .iter()
+                    .map(|t| t.llvm_name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                em.decls.declare_once(name, &return_type.llvm_name(), &llvm_params);
+                em.fn_sigs.insert(name.clone(), (ptypes, return_type.clone()));
+            }
+            StmtKind::Let { name, is_const: true, annotation, value } => {
+                let ty = annotation.clone().unwrap_or_else(|| em.infer_const_type(value));
+                let gname = format!("@gconst.{name}");
+                em.globals.push(format!(
+                    "{gname} = internal global {} {}",
+                    ty.llvm_name(),
+                    Emitter::zero_value(&ty)
+                ));
+                em.global_consts.insert(name.clone(), (gname, ty));
             }
             _ => {}
         }
     }
 
+    // Pass 2: emit user functions.
     for stmt in &program.statements {
         if let StmtKind::Fn { name, params, return_type, body } = &stmt.kind {
-            em.body.clear();
             em.reg_id = 0;
             em.lbl_id = 0;
             em.terminated = false;
             em.current_ret = return_type.clone();
             em.in_main = false;
             em.scopes = vec![HashMap::new()];
-            em.mem_cleanup.clear();
-            let sig = params.iter().map(|p| format!("{} %{}.arg", p.ty.llvm_name(), p.name)).collect::<Vec<_>>().join(", ");
+            em.mem_stack.clear();
+            em.loop_stack.clear();
+            em.entry_allocas.clear();
+            em.body.clear();
+
+            let sig = params
+                .iter()
+                .map(|p| format!("{} %.arg.{}", p.ty.llvm_name(), p.name))
+                .collect::<Vec<_>>()
+                .join(", ");
             for p in params {
-                let slot = em.next_reg();
-                em.body.push(format!("  {slot} = alloca {}", p.ty.llvm_name()));
-                em.body.push(format!("  store {} %{}.arg, ptr {slot}", p.ty.llvm_name(), p.name));
-                em.scopes[0].insert(p.name.clone(), Slot { ptr: slot, ty: p.ty.clone() });
+                let slot = em.alloc_entry(&p.ty.llvm_name());
+                em.emit(format!("store {} %.arg.{}, ptr {slot}", p.ty.llvm_name(), p.name));
+                if let Some(scope) = em.scopes.last_mut() {
+                    scope.insert(p.name.clone(), Slot { ptr: slot, ty: p.ty.clone() });
+                }
             }
-            for s in body { em.emit_stmt(s); }
+            for s in body {
+                em.emit_stmt(s);
+            }
             if !em.terminated {
-                em.body.push(match return_type {
-                    Type::Void => "  ret void".to_string(),
-                    Type::Float32 | Type::Float64 => format!("  ret {} 0.0", return_type.llvm_name()),
-                    Type::Str | Type::Mem | Type::RawPtr | Type::Ptr(_) | Type::List(_) => "  ret ptr null".to_string(),
-                    _ => format!("  ret {} 0", return_type.llvm_name()),
-                });
+                let fallback = if *return_type == Type::Void {
+                    "ret void".to_string()
+                } else {
+                    format!("ret {} {}", return_type.llvm_name(), Emitter::zero_value(return_type))
+                };
+                em.emit_ret(fallback);
             }
-            em.functions.push(format!("define {} @{name}({sig}) {{\nentry:\n{}\n}}", return_type.llvm_name(), em.body.join("\n")));
+            em.finish_function(format!("define {} @{name}({sig})", return_type.llvm_name()));
         }
     }
 
-    em.body.clear();
+    // Pass 3: emit @main(i32 %argc, ptr %argv).
     em.reg_id = 0;
     em.lbl_id = 0;
     em.terminated = false;
     em.current_ret = Type::Int32;
     em.in_main = true;
     em.scopes = vec![HashMap::new()];
-    em.mem_cleanup.clear();
+    em.mem_stack.clear();
+    em.loop_stack.clear();
+    em.entry_allocas.clear();
+    em.body.clear();
+
     for stmt in &program.statements {
-        if !matches!(stmt.kind, StmtKind::Fn { .. } | StmtKind::Group { .. } | StmtKind::External { .. } | StmtKind::Link(_) | StmtKind::Use(_)) {
+        if !matches!(
+            stmt.kind,
+            StmtKind::Fn { .. }
+                | StmtKind::Group { .. }
+                | StmtKind::External { .. }
+                | StmtKind::Link(_)
+                | StmtKind::Use(_)
+        ) {
             em.emit_stmt(stmt);
         }
     }
-    if !em.terminated { em.body.push("  ret i32 0".to_string()); }
+    if !em.terminated {
+        em.free_mem_from_depth(0);
+        em.emit_ret("ret i32 0".to_string());
+    }
+    em.finish_function("define i32 @main(i32 %argc, ptr %argv)".to_string());
 
+    // Assemble full module text.
     let mut out = String::new();
-    let mut declared: HashSet<String> = HashSet::new();
     let _ = writeln!(out, "; ModuleID = \"i_lang_module\"");
-    let _ = writeln!(out, "; Generated by I v0.4 compiler (opaque pointers enabled)");
-    let _ = writeln!(out, "; Compile with: clang -O3 output.ll -o program");
+    let _ = writeln!(out, "; Generated by I Programming Language v1.0.0 (opaque pointers)");
     let _ = writeln!(out);
-    if declared.insert("printf".to_string()) {
-        let _ = writeln!(out, "declare i32 @printf(ptr, ...)");
-    }
-    if em.uses_malloc && declared.insert("malloc".to_string()) {
-        let _ = writeln!(out, "declare ptr @malloc(i64)");
-    }
-    if em.uses_list && declared.insert("realloc".to_string()) {
-        let _ = writeln!(out, "declare ptr @realloc(ptr, i64)");
-    }
-    if em.uses_memory {
-        if declared.insert("calloc".to_string()) {
-            let _ = writeln!(out, "declare ptr @calloc(i64, i64)");
-        }
-        if declared.insert("free".to_string()) {
-            let _ = writeln!(out, "declare void @free(ptr)");
-        }
-    }
-    if em.uses_ask {
-        let _ = writeln!(out, "@stdin = external global ptr");
-        if declared.insert("fgets".to_string()) {
-            let _ = writeln!(out, "declare ptr @fgets(ptr, i32, ptr)");
-        }
-        if declared.insert("fflush".to_string()) {
-            let _ = writeln!(out, "declare i32 @fflush(ptr)");
-        }
-        if declared.insert("strlen".to_string()) {
-            let _ = writeln!(out, "declare i64 @strlen(ptr)");
-        }
-    }
-    if em.uses_file_io {
-        if declared.insert("fopen".to_string()) {
-            let _ = writeln!(out, "declare ptr @fopen(ptr, ptr)");
-        }
-        if declared.insert("fputs".to_string()) {
-            let _ = writeln!(out, "declare i32 @fputs(ptr, ptr)");
-        }
-        if declared.insert("fseek".to_string()) {
-            let _ = writeln!(out, "declare i32 @fseek(ptr, i64, i32)");
-        }
-        if declared.insert("ftell".to_string()) {
-            let _ = writeln!(out, "declare i64 @ftell(ptr)");
-        }
-        if declared.insert("fread".to_string()) {
-            let _ = writeln!(out, "declare i64 @fread(ptr, i64, i64, ptr)");
-        }
-        if declared.insert("fclose".to_string()) {
-            let _ = writeln!(out, "declare i32 @fclose(ptr)");
-        }
-        if declared.insert("exit".to_string()) {
-            let _ = writeln!(out, "declare void @exit(i32)");
-        }
-    }
-    for (name, ptypes, ret_ty) in external_decls {
-        if declared.insert(name.clone()) {
-            let args_sig = ptypes.iter().map(|t| t.llvm_name()).collect::<Vec<_>>().join(", ");
-            let _ = writeln!(out, "declare {} @{name}({args_sig})", ret_ty.llvm_name());
-        }
-    }
-    let _ = writeln!(out);
+
     if em.uses_list {
-        let _ = writeln!(out, "%IList = type {{ ptr, i64, i64 }}");
+        let _ = writeln!(out, "%struct.IList = type {{ ptr, i64, i64 }}");
     }
-    for td in em.type_defs { let _ = writeln!(out, "{td}"); }
+    let mut group_names: Vec<String> = em.groups.keys().cloned().collect();
+    group_names.sort();
+    for gname in group_names {
+        if let Some(fields) = em.groups.get(&gname) {
+            let ftypes = fields
+                .iter()
+                .map(|f| f.ty.llvm_name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "%struct.{gname} = type {{ {ftypes} }}");
+        }
+    }
+    if em.uses_list || !em.groups.is_empty() {
+        let _ = writeln!(out);
+    }
+
+    em.decls.write_to(&mut out);
     let _ = writeln!(out);
-    for g in em.globals { let _ = writeln!(out, "{g}"); }
-    let _ = writeln!(out);
-    for f in em.functions { let _ = writeln!(out, "{f}\n"); }
-    let _ = writeln!(out, "define i32 @main() {{\nentry:\n{}\n}}", em.body.join("\n"));
+
+    for g in &em.globals {
+        let _ = writeln!(out, "{g}");
+    }
+    if !em.globals.is_empty() {
+        let _ = writeln!(out);
+    }
+
+    for f in &em.functions {
+        let _ = writeln!(out, "{f}");
+        let _ = writeln!(out);
+    }
+
     out
 }

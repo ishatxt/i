@@ -1,4 +1,8 @@
-/target/
+/target
 *.ll
+*.out
+*.exe
 build_*
+i_milestone3_tmp.txt
+demo_app/
 .DS_Store

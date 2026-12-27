@@ -11,8 +11,8 @@ sq = square(9)
 say "Double is: {d}"
 say "Square is: {sq}"
 
-# 3. File Reading & Writing
-tmp_path = "/tmp/i_milestone3.txt"
+# 3. Cross-Platform File Reading & Writing
+tmp_path = "i_milestone3_tmp.txt"
 write_file(tmp_path, "Saved by I at native speed!")
 content = read_file(tmp_path)
 say content

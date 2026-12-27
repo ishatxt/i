@@ -5,6 +5,7 @@ on:
     branches: ["**"]
   pull_request:
     branches: ["**"]
+  workflow_dispatch:
 
 jobs:
   build-and-test:
@@ -21,28 +22,41 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang
 
+      - name: Run Rust unit and integration tests
+        run: cargo test --all-targets
+
       - name: Build i compiler (release)
         run: cargo build --release
 
-      - name: Compile and run examples/hello.i
-        run: |
-          ./target/release/i build examples/hello.i -o build_hello
-          ./build_hello
+      - name: Check compiler version
+        run: ./target/release/i --version
 
-      - name: Compile and run examples/speed.i
+      - name: Check all examples with i check
         run: |
-          ./target/release/i build examples/speed.i -o build_speed
-          ./build_speed
+          ./target/release/i check examples/hello.i
+          ./target/release/i check examples/speed.i
+          ./target/release/i check examples/milestone2.i
+          ./target/release/i check examples/milestone3.i
+          ./target/release/i check examples/milestone4.i
+          ./target/release/i check examples/showcase.i
 
-      - name: Compile and run examples/milestone2.i
-        run: |
-          ./target/release/i build examples/milestone2.i -o build_milestone2
-          ./build_milestone2
+      - name: Run examples/hello.i
+        run: ./target/release/i run examples/hello.i
+
+      - name: Run examples/speed.i
+        run: ./target/release/i run examples/speed.i
+
+      - name: Run examples/milestone2.i
+        run: ./target/release/i run examples/milestone2.i
 
       - name: Run examples/milestone3.i with piped input
-        run: |
-          echo "Alex" | ./target/release/i run examples/milestone3.i
+        run: echo "Alex" | ./target/release/i run examples/milestone3.i
 
       - name: Run examples/milestone4.i
-        run: |
-          ./target/release/i run examples/milestone4.i
+        run: ./target/release/i run examples/milestone4.i
+
+      - name: Run examples/showcase.i
+        run: ./target/release/i run examples/showcase.i
+
+      - name: Test i new starter project
+        run: ./target/release/i new demo_app && ./target/release/i run demo_app/main.i

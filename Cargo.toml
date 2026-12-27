@@ -1,12 +1,12 @@
 [package]
 name = "i-lang"
-version = "0.4.0"
+version = "1.0.0"
 edition = "2021"
-description = "Standalone compiler for the I programming language (.i) emitting modern LLVM IR"
+description = "Standalone compiler for the I programming language (.i) emitting modern opaque-pointer LLVM IR"
 
 [[bin]]
 name = "i"
 path = "src/main.rs"
 
 [dependencies]
-# Zero external dependencies: pure Rust frontend + direct LLVM IR (.ll) text emission
+# Zero external dependencies: 100% pure Rust std frontend + direct LLVM IR (.ll) text emission

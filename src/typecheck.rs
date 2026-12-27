@@ -1,0 +1,1260 @@
+use std::collections::HashMap;
+use crate::ast::{
+    AssignOp, AssignTarget, BinaryOp, Expr, ExprKind, GroupField, InterpPart, Program, RepeatKind,
+    Stmt, StmtKind, Type, UnaryOp,
+};
+use crate::error::{closest_match, Diagnostic};
+use crate::stdlib::{lookup_builtin, BuiltinKind, BUILTIN_NAMES};
+use crate::token::Span;
+
+#[derive(Clone)]
+struct FnSig {
+    params: Vec<Type>,
+    return_type: Type,
+}
+
+#[derive(Clone)]
+struct VarInfo {
+    ty: Type,
+    is_const: bool,
+}
+
+pub fn is_assignable(target: &Type, value: &Type) -> bool {
+    if target == value {
+        return true;
+    }
+    if target.is_int() && value.is_int() {
+        return true;
+    }
+    if *target == Type::Float64 && (value.is_float() || value.is_int()) {
+        return true;
+    }
+    if *target == Type::Float32 && (value.is_float() || value.is_int()) {
+        return true;
+    }
+    if *target == Type::RawPtr && value.is_pointer_like() {
+        return true;
+    }
+    if matches!(target, Type::Ptr(_)) && *value == Type::RawPtr {
+        return true;
+    }
+    false
+}
+
+pub fn is_castable(from: &Type, to: &Type) -> bool {
+    if from == to {
+        return true;
+    }
+    if from.is_numeric() && to.is_numeric() {
+        return true;
+    }
+    if *from == Type::Bool && to.is_int() {
+        return true;
+    }
+    if from.is_int() && *to == Type::Bool {
+        return true;
+    }
+    if from.is_pointer_like() && to.is_pointer_like() {
+        return true;
+    }
+    if from.is_int() && to.is_pointer_like() {
+        return true;
+    }
+    if from.is_pointer_like() && to.is_int() {
+        return true;
+    }
+    false
+}
+
+pub fn promote_numeric(a: &Type, b: &Type) -> Type {
+    if *a == Type::Float64 || *b == Type::Float64 {
+        return Type::Float64;
+    }
+    if *a == Type::Float32 || *b == Type::Float32 {
+        return Type::Float32;
+    }
+    if a.is_unsigned_int() && b.is_unsigned_int() {
+        return if a.bit_width() >= b.bit_width() {
+            a.clone()
+        } else {
+            b.clone()
+        };
+    }
+    if *a == Type::Int64 || *b == Type::Int64 || *a == Type::UInt64 || *b == Type::UInt64 {
+        return Type::Int64;
+    }
+    if *a == Type::Int32 || *b == Type::Int32 || *a == Type::UInt32 || *b == Type::UInt32 {
+        return Type::Int32;
+    }
+    if *a == Type::Int16 || *b == Type::Int16 {
+        return Type::Int16;
+    }
+    if *a == Type::UInt8 || *b == Type::UInt8 {
+        return Type::UInt8;
+    }
+    Type::Int8
+}
+
+struct Checker {
+    fns: HashMap<String, FnSig>,
+    groups: HashMap<String, Vec<GroupField>>,
+    consts: HashMap<String, Type>,
+    scopes: Vec<HashMap<String, VarInfo>>,
+    current_ret: Type,
+    in_fn: bool,
+    loop_depth: usize,
+    diags: Vec<Diagnostic>,
+}
+
+impl Checker {
+    fn new() -> Self {
+        Self {
+            fns: HashMap::new(),
+            groups: HashMap::new(),
+            consts: HashMap::new(),
+            scopes: vec![HashMap::new()],
+            current_ret: Type::Void,
+            in_fn: false,
+            loop_depth: 0,
+            diags: Vec::new(),
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<VarInfo> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(info) = scope.get(name) {
+                return Some(info.clone());
+            }
+        }
+        self.consts.get(name).map(|ty| VarInfo {
+            ty: ty.clone(),
+            is_const: true,
+        })
+    }
+
+    fn all_var_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for scope in self.scopes.iter().rev() {
+            for k in scope.keys() {
+                names.push(k.clone());
+            }
+        }
+        for k in self.consts.keys() {
+            names.push(k.clone());
+        }
+        names
+    }
+
+    fn all_callable_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.fns.keys().cloned().collect();
+        names.extend(self.groups.keys().cloned());
+        for b in BUILTIN_NAMES {
+            names.push((*b).to_string());
+        }
+        names
+    }
+
+    fn define_var(&mut self, name: String, ty: Type, is_const: bool) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, VarInfo { ty, is_const });
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
+    }
+
+    fn validate_type_exists(&mut self, ty: &Type, span: &Span) {
+        match ty {
+            Type::Group(name) => {
+                if !self.groups.contains_key(name) {
+                    let group_names: Vec<String> = self.groups.keys().cloned().collect();
+                    let refs: Vec<&str> = group_names.iter().map(|s| s.as_str()).collect();
+                    let mut diag = Diagnostic::error(span.clone(), format!("unknown type '{name}'"));
+                    if let Some(sugg) = closest_match(name, refs) {
+                        diag = diag.with_hint(format!("Did you mean group '{sugg}'?"));
+                    }
+                    self.diags.push(diag);
+                }
+            }
+            Type::Ptr(inner) | Type::List(inner) => self.validate_type_exists(inner, span),
+            _ => {}
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr) -> Type {
+        match &expr.kind {
+            ExprKind::Int(_) => Type::Int64,
+            ExprKind::Float(_) => Type::Float64,
+            ExprKind::Bool(_) => Type::Bool,
+            ExprKind::Null => Type::RawPtr,
+            ExprKind::Str(_) => Type::Str,
+            ExprKind::Sizeof(ty) => {
+                self.validate_type_exists(ty, &expr.span);
+                Type::Int64
+            }
+            ExprKind::Interp(parts) => {
+                for p in parts {
+                    if let InterpPart::Expr(e) = p {
+                        self.check_expr(e);
+                    }
+                }
+                Type::Str
+            }
+            ExprKind::Ident(name) => match self.lookup_var(name) {
+                Some(info) => info.ty,
+                None => {
+                    let names = self.all_var_names();
+                    let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                    let mut diag = Diagnostic::error(
+                        expr.span.clone(),
+                        format!("unknown variable '{name}'"),
+                    );
+                    if let Some(sugg) = closest_match(name, refs) {
+                        diag = diag.with_hint(format!("Did you mean '{sugg}'?"));
+                    } else {
+                        diag = diag.with_hint(format!(
+                            "Create it before using it, for example: {name} = 0"
+                        ));
+                    }
+                    self.diags.push(diag);
+                    Type::Int64
+                }
+            },
+            ExprKind::List(items) => {
+                if items.is_empty() {
+                    return Type::List(Box::new(Type::Int64));
+                }
+                let mut elem = self.check_expr(&items[0]);
+                for item in &items[1..] {
+                    let it = self.check_expr(item);
+                    if elem.is_numeric() && it.is_numeric() {
+                        elem = promote_numeric(&elem, &it);
+                    } else if !is_assignable(&elem, &it) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                item.span.clone(),
+                                format!(
+                                    "list items must have the same type: expected {}, got {}",
+                                    elem.display_name(),
+                                    it.display_name()
+                                ),
+                            )
+                            .with_hint("Keep all values inside [ ] the same type."),
+                        );
+                    }
+                }
+                Type::List(Box::new(elem))
+            }
+            ExprKind::Unary { op, operand } => {
+                let t = self.check_expr(operand);
+                match op {
+                    UnaryOp::Neg => {
+                        if !t.is_numeric() {
+                            self.diags.push(Diagnostic::error(
+                                expr.span.clone(),
+                                format!("cannot negate value of type {}", t.display_name()),
+                            ));
+                        }
+                        t
+                    }
+                    UnaryOp::Not => {
+                        if t != Type::Bool {
+                            self.diags.push(Diagnostic::error(
+                                expr.span.clone(),
+                                format!("'not' expects bool, got {}", t.display_name()),
+                            ));
+                        }
+                        Type::Bool
+                    }
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                let lt = self.check_expr(left);
+                let rt = self.check_expr(right);
+                match op {
+                    BinaryOp::And | BinaryOp::Or => {
+                        if lt != Type::Bool || rt != Type::Bool {
+                            self.diags.push(Diagnostic::error(
+                                expr.span.clone(),
+                                format!(
+                                    "operator '{}' requires bool values, got {} and {}",
+                                    op.as_str(),
+                                    lt.display_name(),
+                                    rt.display_name()
+                                ),
+                            ));
+                        }
+                        Type::Bool
+                    }
+                    BinaryOp::Eq | BinaryOp::Neq => {
+                        let compatible = lt == rt
+                            || (lt.is_numeric() && rt.is_numeric())
+                            || (lt.is_pointer_like() && rt.is_pointer_like());
+                        if !compatible {
+                            self.diags.push(Diagnostic::error(
+                                expr.span.clone(),
+                                format!(
+                                    "cannot compare {} and {} with '{}'",
+                                    lt.display_name(),
+                                    rt.display_name(),
+                                    op.as_str()
+                                ),
+                            ));
+                        }
+                        Type::Bool
+                    }
+                    BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
+                        if !(lt.is_numeric() && rt.is_numeric()) {
+                            self.diags.push(Diagnostic::error(
+                                expr.span.clone(),
+                                format!(
+                                    "operator '{}' requires numeric values, got {} and {}",
+                                    op.as_str(),
+                                    lt.display_name(),
+                                    rt.display_name()
+                                ),
+                            ));
+                        }
+                        Type::Bool
+                    }
+                    BinaryOp::Add if lt == Type::Str && rt == Type::Str => Type::Str,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                        if lt.is_numeric() && rt.is_numeric() {
+                            promote_numeric(&lt, &rt)
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                expr.span.clone(),
+                                format!(
+                                    "operator '{}' cannot combine {} and {}",
+                                    op.as_str(),
+                                    lt.display_name(),
+                                    rt.display_name()
+                                ),
+                            ));
+                            Type::Int64
+                        }
+                    }
+                }
+            }
+            ExprKind::Cast { expr: inner, target } => {
+                let from = self.check_expr(inner);
+                self.validate_type_exists(target, &expr.span);
+                if !is_castable(&from, target) {
+                    self.diags.push(Diagnostic::error(
+                        expr.span.clone(),
+                        format!(
+                            "cannot cast {} to {}",
+                            from.display_name(),
+                            target.display_name()
+                        ),
+                    ));
+                }
+                target.clone()
+            }
+            ExprKind::Ask(prompt) => {
+                let pt = self.check_expr(prompt);
+                if pt != Type::Str {
+                    self.diags.push(Diagnostic::error(
+                        prompt.span.clone(),
+                        format!("'ask' prompt must be str, got {}", pt.display_name()),
+                    ));
+                }
+                Type::Str
+            }
+            ExprKind::AddressOf(target) => match &target.kind {
+                ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::ValueAt(_) => {
+                    let inner = self.check_expr(target);
+                    if inner == Type::Mem {
+                        Type::RawPtr
+                    } else {
+                        Type::Ptr(Box::new(inner))
+                    }
+                }
+                _ => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            target.span.clone(),
+                            "cannot take 'address of' a temporary value",
+                        )
+                        .with_hint("Store the value in a variable first, then write: address of my_var"),
+                    );
+                    Type::RawPtr
+                }
+            },
+            ExprKind::ValueAt(ptr_expr) => {
+                let pt = self.check_expr(ptr_expr);
+                match pt {
+                    Type::Ptr(inner) => *inner,
+                    Type::RawPtr | Type::Mem => Type::Int64,
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            ptr_expr.span.clone(),
+                            format!("cannot use 'value at' on non-pointer type {}", other.display_name()),
+                        ));
+                        Type::Int64
+                    }
+                }
+            }
+            ExprKind::Index { target, index } => {
+                let tt = self.check_expr(target);
+                let it = self.check_expr(index);
+                if !it.is_int() {
+                    self.diags.push(Diagnostic::error(
+                        index.span.clone(),
+                        format!("index must be an integer, got {}", it.display_name()),
+                    ));
+                }
+                match tt {
+                    Type::List(elem) | Type::Ptr(elem) => *elem,
+                    Type::Mem | Type::RawPtr => Type::Int64,
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            expr.span.clone(),
+                            format!("cannot index type {}", other.display_name()),
+                        ));
+                        Type::Int64
+                    }
+                }
+            }
+            ExprKind::Field { target, field } => {
+                let tt = self.check_expr(target);
+                match tt {
+                    Type::List(_) if field == "len" => Type::Int64,
+                    Type::Str if field == "len" => Type::Int64,
+                    Type::Group(gname) => {
+                        let fields = self.groups.get(&gname).cloned().unwrap_or_default();
+                        if let Some(f) = fields.iter().find(|f| &f.name == field) {
+                            f.ty.clone()
+                        } else {
+                            let refs: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+                            let mut diag = Diagnostic::error(
+                                expr.span.clone(),
+                                format!("group '{gname}' has no field '{field}'"),
+                            );
+                            if let Some(sugg) = closest_match(field, refs) {
+                                diag = diag.with_hint(format!(
+                                    "Group '{gname}' has no field '{field}'. Did you mean '{sugg}'?"
+                                ));
+                            }
+                            self.diags.push(diag);
+                            Type::Int64
+                        }
+                    }
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            expr.span.clone(),
+                            format!("type {} has no field '{field}'", other.display_name()),
+                        ));
+                        Type::Int64
+                    }
+                }
+            }
+            ExprKind::Method { target, name, args } => {
+                let tt = self.check_expr(target);
+                if let Type::List(elem) = tt {
+                    if name == "add" {
+                        if args.len() != 1 {
+                            self.diags.push(Diagnostic::error(
+                                expr.span.clone(),
+                                format!("list.add() expects 1 argument, got {}", args.len()),
+                            ));
+                        } else {
+                            let at = self.check_expr(&args[0]);
+                            if !is_assignable(&elem, &at) {
+                                self.diags.push(Diagnostic::error(
+                                    args[0].span.clone(),
+                                    format!(
+                                        "cannot add {} to list of {}",
+                                        at.display_name(),
+                                        elem.display_name()
+                                    ),
+                                ));
+                            }
+                        }
+                        return Type::Void;
+                    }
+                    if name == "pop" {
+                        if !args.is_empty() {
+                            self.diags.push(Diagnostic::error(
+                                expr.span.clone(),
+                                format!("list.pop() expects 0 arguments, got {}", args.len()),
+                            ));
+                        }
+                        return *elem;
+                    }
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        expr.span.clone(),
+                        format!("unknown method '{name}()'"),
+                    )
+                    .with_hint("Lists support .add(item) and .pop()."),
+                );
+                Type::Void
+            }
+            ExprKind::Call { callee, args } => {
+                // 1. Group constructor
+                if let Some(fields) = self.groups.get(callee).cloned() {
+                    let mut seen = vec![false; fields.len()];
+                    for (idx, arg) in args.iter().enumerate() {
+                        let got = self.check_expr(&arg.value);
+                        let matched = match &arg.name {
+                            Some(n) => fields.iter().position(|f| &f.name == n),
+                            None => {
+                                if idx < fields.len() {
+                                    Some(idx)
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        match matched {
+                            Some(fi) => {
+                                if seen[fi] {
+                                    self.diags.push(Diagnostic::error(
+                                        arg.value.span.clone(),
+                                        format!("field '{}' specified more than once in '{callee}'", fields[fi].name),
+                                    ));
+                                }
+                                seen[fi] = true;
+                                if !is_assignable(&fields[fi].ty, &got) {
+                                    self.diags.push(Diagnostic::error(
+                                        arg.value.span.clone(),
+                                        format!(
+                                            "field '{}' in '{callee}' expects {}, got {}",
+                                            fields[fi].name,
+                                            fields[fi].ty.display_name(),
+                                            got.display_name()
+                                        ),
+                                    ));
+                                }
+                            }
+                            None => {
+                                let label = arg.name.clone().unwrap_or_else(|| format!("#{}", idx + 1));
+                                let refs: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+                                let mut diag = Diagnostic::error(
+                                    arg.value.span.clone(),
+                                    format!("group '{callee}' has no field '{label}'"),
+                                );
+                                if let Some(sugg) = arg.name.as_deref().and_then(|n| closest_match(n, refs)) {
+                                    diag = diag.with_hint(format!(
+                                        "Group '{callee}' has no field '{label}'. Did you mean '{sugg}'?"
+                                    ));
+                                }
+                                self.diags.push(diag);
+                            }
+                        }
+                    }
+                    for (fi, present) in seen.iter().enumerate() {
+                        if !present {
+                            self.diags.push(Diagnostic::error(
+                                expr.span.clone(),
+                                format!(
+                                    "missing required field '{}' when creating '{callee}'",
+                                    fields[fi].name
+                                ),
+                            ));
+                        }
+                    }
+                    return Type::Group(callee.clone());
+                }
+
+                // 2. Built-in stdlib function
+                if let Some(builtin) = lookup_builtin(callee) {
+                    return self.check_builtin(builtin, callee, args, &expr.span);
+                }
+
+                // 3. User-defined or external C function
+                if let Some(sig) = self.fns.get(callee).cloned() {
+                    if args.len() != sig.params.len() {
+                        self.diags.push(Diagnostic::error(
+                            expr.span.clone(),
+                            format!(
+                                "function '{callee}' expects {} argument(s), got {}",
+                                sig.params.len(),
+                                args.len()
+                            ),
+                        ));
+                    }
+                    for (idx, arg) in args.iter().enumerate() {
+                        let got = self.check_expr(&arg.value);
+                        if let Some(expected) = sig.params.get(idx) {
+                            if !is_assignable(expected, &got) {
+                                self.diags.push(Diagnostic::error(
+                                    arg.value.span.clone(),
+                                    format!(
+                                        "argument {} of '{callee}' expects {}, got {}",
+                                        idx + 1,
+                                        expected.display_name(),
+                                        got.display_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    return sig.return_type;
+                }
+
+                for arg in args {
+                    self.check_expr(&arg.value);
+                }
+                let candidates = self.all_callable_names();
+                let refs: Vec<&str> = candidates.iter().map(|s| s.as_str()).collect();
+                let mut diag = Diagnostic::error(
+                    expr.span.clone(),
+                    format!("unknown function or group '{callee}'"),
+                );
+                if let Some(sugg) = closest_match(callee, refs) {
+                    diag = diag.with_hint(format!("Did you mean '{sugg}'?"));
+                }
+                self.diags.push(diag);
+                Type::Int64
+            }
+        }
+    }
+
+    fn check_builtin(
+        &mut self,
+        builtin: BuiltinKind,
+        name: &str,
+        args: &[crate::ast::NamedArg],
+        span: &Span,
+    ) -> Type {
+        let mut arg_types = Vec::new();
+        for a in args {
+            arg_types.push(self.check_expr(&a.value));
+        }
+        match builtin {
+            BuiltinKind::WriteFile | BuiltinKind::AppendFile => {
+                if arg_types.len() != 2 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("{name}() expects 2 arguments (path, text), got {}", arg_types.len()),
+                    ));
+                } else {
+                    if arg_types[0] != Type::Str {
+                        self.diags.push(Diagnostic::error(
+                            args[0].value.span.clone(),
+                            format!("{name}() path must be str, got {}", arg_types[0].display_name()),
+                        ));
+                    }
+                    if arg_types[1] != Type::Str {
+                        self.diags.push(Diagnostic::error(
+                            args[1].value.span.clone(),
+                            format!("{name}() text must be str, got {}", arg_types[1].display_name()),
+                        ));
+                    }
+                }
+                Type::Bool
+            }
+            BuiltinKind::ReadFile => {
+                if arg_types.len() != 1 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("read_file() expects 1 argument (path), got {}", arg_types.len()),
+                    ));
+                } else if arg_types[0] != Type::Str {
+                    self.diags.push(Diagnostic::error(
+                        args[0].value.span.clone(),
+                        format!("read_file() path must be str, got {}", arg_types[0].display_name()),
+                    ));
+                }
+                Type::Str
+            }
+            BuiltinKind::FileExists => {
+                if arg_types.len() != 1 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("file_exists() expects 1 argument (path), got {}", arg_types.len()),
+                    ));
+                } else if arg_types[0] != Type::Str {
+                    self.diags.push(Diagnostic::error(
+                        args[0].value.span.clone(),
+                        format!("file_exists() path must be str, got {}", arg_types[0].display_name()),
+                    ));
+                }
+                Type::Bool
+            }
+            BuiltinKind::ToInt => {
+                if arg_types.len() != 1 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("to_int() expects 1 argument, got {}", arg_types.len()),
+                    ));
+                } else if arg_types[0] != Type::Str && !arg_types[0].is_numeric() {
+                    self.diags.push(Diagnostic::error(
+                        args[0].value.span.clone(),
+                        format!("to_int() expects str or number, got {}", arg_types[0].display_name()),
+                    ));
+                }
+                Type::Int64
+            }
+            BuiltinKind::ToFloat => {
+                if arg_types.len() != 1 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("to_float() expects 1 argument, got {}", arg_types.len()),
+                    ));
+                } else if arg_types[0] != Type::Str && !arg_types[0].is_numeric() {
+                    self.diags.push(Diagnostic::error(
+                        args[0].value.span.clone(),
+                        format!("to_float() expects str or number, got {}", arg_types[0].display_name()),
+                    ));
+                }
+                Type::Float64
+            }
+            BuiltinKind::ToStr => {
+                if arg_types.len() != 1 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("to_str() expects 1 argument, got {}", arg_types.len()),
+                    ));
+                }
+                Type::Str
+            }
+            BuiltinKind::Abs => {
+                if arg_types.len() != 1 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("abs() expects 1 numeric argument, got {}", arg_types.len()),
+                    ));
+                    return Type::Int64;
+                }
+                if !arg_types[0].is_numeric() {
+                    self.diags.push(Diagnostic::error(
+                        args[0].value.span.clone(),
+                        format!("abs() expects a number, got {}", arg_types[0].display_name()),
+                    ));
+                    return Type::Int64;
+                }
+                arg_types[0].clone()
+            }
+            BuiltinKind::Min | BuiltinKind::Max => {
+                if arg_types.len() != 2 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("{name}() expects 2 numeric arguments, got {}", arg_types.len()),
+                    ));
+                    return Type::Int64;
+                }
+                if !arg_types[0].is_numeric() || !arg_types[1].is_numeric() {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!(
+                            "{name}() expects numbers, got {} and {}",
+                            arg_types[0].display_name(),
+                            arg_types[1].display_name()
+                        ),
+                    ));
+                    return Type::Int64;
+                }
+                promote_numeric(&arg_types[0], &arg_types[1])
+            }
+            BuiltinKind::Exit => {
+                if arg_types.len() != 1 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("exit() expects 1 integer code, got {}", arg_types.len()),
+                    ));
+                } else if !arg_types[0].is_int() {
+                    self.diags.push(Diagnostic::error(
+                        args[0].value.span.clone(),
+                        format!("exit() code must be an integer, got {}", arg_types[0].display_name()),
+                    ));
+                }
+                Type::Void
+            }
+            BuiltinKind::TimeMs => {
+                if !arg_types.is_empty() {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("time_ms() takes no arguments, got {}", arg_types.len()),
+                    ));
+                }
+                Type::Int64
+            }
+        }
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Use(_) | StmtKind::Link(_) | StmtKind::External { .. } | StmtKind::Group { .. } | StmtKind::Fn { .. } => {}
+            StmtKind::Let { name, is_const, annotation, value } => {
+                if *is_const && !self.in_fn && self.consts.contains_key(name) {
+                    // Already registered in pass 1; just validate value.
+                    let vt = self.check_expr(value);
+                    let target = annotation.clone().unwrap_or_else(|| vt.clone());
+                    if !is_assignable(&target, &vt) {
+                        self.diags.push(Diagnostic::error(
+                            stmt.span.clone(),
+                            format!(
+                                "cannot assign {} to constant '{name}' declared as {}",
+                                vt.display_name(),
+                                target.display_name()
+                            ),
+                        ));
+                    }
+                    return;
+                }
+                let vt = self.check_expr(value);
+                if let Some(ann) = annotation {
+                    self.validate_type_exists(ann, &stmt.span);
+                    if !is_assignable(ann, &vt) {
+                        self.diags.push(Diagnostic::error(
+                            stmt.span.clone(),
+                            format!(
+                                "cannot assign {} to '{name}' declared as {}",
+                                vt.display_name(),
+                                ann.display_name()
+                            ),
+                        ));
+                    }
+                    self.define_var(name.clone(), ann.clone(), *is_const);
+                } else {
+                    self.define_var(name.clone(), vt, *is_const);
+                }
+            }
+            StmtKind::Assign { target, op, value } => {
+                let rv = self.check_expr(value);
+                match target {
+                    AssignTarget::Ident(name) => {
+                        if let Some(existing) = self.lookup_var(name) {
+                            if existing.is_const {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        stmt.span.clone(),
+                                        format!("cannot reassign constant '{name}'"),
+                                    )
+                                    .with_hint(format!("Remove 'const' from '{name}' if it needs to change.")),
+                                );
+                                return;
+                            }
+                            if !matches!(op, AssignOp::Assign) {
+                                if !existing.ty.is_numeric() || !rv.is_numeric() {
+                                    self.diags.push(Diagnostic::error(
+                                        stmt.span.clone(),
+                                        format!(
+                                            "operator '{}' requires numeric types, got {} and {}",
+                                            op.as_str(),
+                                            existing.ty.display_name(),
+                                            rv.display_name()
+                                        ),
+                                    ));
+                                }
+                            } else if !is_assignable(&existing.ty, &rv) {
+                                self.diags.push(Diagnostic::error(
+                                    stmt.span.clone(),
+                                    format!(
+                                        "cannot reassign '{name}' ({}) with {}",
+                                        existing.ty.display_name(),
+                                        rv.display_name()
+                                    ),
+                                ));
+                            }
+                        } else if matches!(op, AssignOp::Assign) {
+                            self.define_var(name.clone(), rv, false);
+                        } else {
+                            let names = self.all_var_names();
+                            let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                            let mut diag = Diagnostic::error(
+                                stmt.span.clone(),
+                                format!("unknown variable '{name}'"),
+                            );
+                            if let Some(sugg) = closest_match(name, refs) {
+                                diag = diag.with_hint(format!("Did you mean '{sugg}'?"));
+                            }
+                            self.diags.push(diag);
+                        }
+                    }
+                    AssignTarget::Field { target: base, field } => {
+                        let bt = self.check_expr(base);
+                        let expected = match bt {
+                            Type::Group(gname) => {
+                                let fields = self.groups.get(&gname).cloned().unwrap_or_default();
+                                match fields.iter().find(|f| &f.name == field) {
+                                    Some(f) => f.ty.clone(),
+                                    None => {
+                                        let refs: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+                                        let mut diag = Diagnostic::error(
+                                            stmt.span.clone(),
+                                            format!("group '{gname}' has no field '{field}'"),
+                                        );
+                                        if let Some(sugg) = closest_match(field, refs) {
+                                            diag = diag.with_hint(format!(
+                                                "Group '{gname}' has no field '{field}'. Did you mean '{sugg}'?"
+                                            ));
+                                        }
+                                        self.diags.push(diag);
+                                        return;
+                                    }
+                                }
+                            }
+                            other => {
+                                self.diags.push(Diagnostic::error(
+                                    stmt.span.clone(),
+                                    format!("cannot assign field '{field}' on {}", other.display_name()),
+                                ));
+                                return;
+                            }
+                        };
+                        if !matches!(op, AssignOp::Assign) && (!expected.is_numeric() || !rv.is_numeric()) {
+                            self.diags.push(Diagnostic::error(
+                                stmt.span.clone(),
+                                format!("operator '{}' requires numeric types", op.as_str()),
+                            ));
+                        } else if !is_assignable(&expected, &rv) {
+                            self.diags.push(Diagnostic::error(
+                                stmt.span.clone(),
+                                format!(
+                                    "cannot assign {} to field '{field}' ({})",
+                                    rv.display_name(),
+                                    expected.display_name()
+                                ),
+                            ));
+                        }
+                    }
+                    AssignTarget::Index { target: base, index } => {
+                        let bt = self.check_expr(base);
+                        let it = self.check_expr(index);
+                        if !it.is_int() {
+                            self.diags.push(Diagnostic::error(
+                                index.span.clone(),
+                                "index must be an integer",
+                            ));
+                        }
+                        let elem = match bt {
+                            Type::List(e) | Type::Ptr(e) => *e,
+                            Type::Mem | Type::RawPtr => Type::Int64,
+                            other => {
+                                self.diags.push(Diagnostic::error(
+                                    stmt.span.clone(),
+                                    format!("cannot index-assign type {}", other.display_name()),
+                                ));
+                                return;
+                            }
+                        };
+                        if !matches!(op, AssignOp::Assign) && (!elem.is_numeric() || !rv.is_numeric()) {
+                            self.diags.push(Diagnostic::error(
+                                stmt.span.clone(),
+                                format!("operator '{}' requires numeric types", op.as_str()),
+                            ));
+                        } else if !is_assignable(&elem, &rv) {
+                            self.diags.push(Diagnostic::error(
+                                stmt.span.clone(),
+                                format!(
+                                    "cannot assign {} to element of type {}",
+                                    rv.display_name(),
+                                    elem.display_name()
+                                ),
+                            ));
+                        }
+                    }
+                    AssignTarget::ValueAt(ptr_expr) => {
+                        let pt = self.check_expr(ptr_expr);
+                        let inner = match pt {
+                            Type::Ptr(e) => *e,
+                            Type::RawPtr | Type::Mem => Type::Int64,
+                            other => {
+                                self.diags.push(Diagnostic::error(
+                                    ptr_expr.span.clone(),
+                                    format!("cannot assign 'value at' non-pointer type {}", other.display_name()),
+                                ));
+                                return;
+                            }
+                        };
+                        if !matches!(op, AssignOp::Assign) && (!inner.is_numeric() || !rv.is_numeric()) {
+                            self.diags.push(Diagnostic::error(
+                                stmt.span.clone(),
+                                format!("operator '{}' requires numeric types", op.as_str()),
+                            ));
+                        } else if !is_assignable(&inner, &rv) {
+                            self.diags.push(Diagnostic::error(
+                                stmt.span.clone(),
+                                format!(
+                                    "cannot store {} through pointer to {}",
+                                    rv.display_name(),
+                                    inner.display_name()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            StmtKind::Say(expr) => {
+                self.check_expr(expr);
+            }
+            StmtKind::Give(opt) => {
+                if !self.in_fn {
+                    self.diags.push(
+                        Diagnostic::error(stmt.span.clone(), "'give' can only be used inside a function")
+                            .with_hint("Move this 'give' inside a 'to name(...):' function block."),
+                    );
+                    return;
+                }
+                match opt {
+                    None if self.current_ret != Type::Void => {
+                        self.diags.push(Diagnostic::error(
+                            stmt.span.clone(),
+                            format!("function must give a value of type {}", self.current_ret.display_name()),
+                        ));
+                    }
+                    Some(e) => {
+                        let got = self.check_expr(e);
+                        if self.current_ret == Type::Void {
+                            self.diags.push(Diagnostic::error(
+                                stmt.span.clone(),
+                                "cannot give a value from a function without a '-> type'",
+                            ));
+                        } else if !is_assignable(&self.current_ret, &got) {
+                            self.diags.push(Diagnostic::error(
+                                e.span.clone(),
+                                format!(
+                                    "return mismatch: expected {}, got {}",
+                                    self.current_ret.display_name(),
+                                    got.display_name()
+                                ),
+                            ));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            StmtKind::Break => {
+                if self.loop_depth == 0 {
+                    self.diags.push(
+                        Diagnostic::error(stmt.span.clone(), "'break' cannot be used outside a loop")
+                            .with_hint("Place 'break' inside a 'repeat' or 'while' loop."),
+                    );
+                }
+            }
+            StmtKind::Continue => {
+                if self.loop_depth == 0 {
+                    self.diags.push(
+                        Diagnostic::error(stmt.span.clone(), "'continue' cannot be used outside a loop")
+                            .with_hint("Place 'continue' inside a 'repeat' or 'while' loop."),
+                    );
+                }
+            }
+            StmtKind::If { condition, then_body, else_ifs, else_body } => {
+                let ct = self.check_expr(condition);
+                if ct != Type::Bool {
+                    self.diags.push(Diagnostic::error(
+                        condition.span.clone(),
+                        format!("'if' condition must be bool, got {}", ct.display_name()),
+                    ));
+                }
+                self.push_scope();
+                for s in then_body {
+                    self.check_stmt(s);
+                }
+                self.pop_scope();
+                for (cond, body) in else_ifs {
+                    let ect = self.check_expr(cond);
+                    if ect != Type::Bool {
+                        self.diags.push(Diagnostic::error(
+                            cond.span.clone(),
+                            format!("'else if' condition must be bool, got {}", ect.display_name()),
+                        ));
+                    }
+                    self.push_scope();
+                    for s in body {
+                        self.check_stmt(s);
+                    }
+                    self.pop_scope();
+                }
+                if !else_body.is_empty() {
+                    self.push_scope();
+                    for s in else_body {
+                        self.check_stmt(s);
+                    }
+                    self.pop_scope();
+                }
+            }
+            StmtKind::While { condition, body } => {
+                let ct = self.check_expr(condition);
+                if ct != Type::Bool {
+                    self.diags.push(Diagnostic::error(
+                        condition.span.clone(),
+                        format!("'while' condition must be bool, got {}", ct.display_name()),
+                    ));
+                }
+                self.loop_depth += 1;
+                self.push_scope();
+                for s in body {
+                    self.check_stmt(s);
+                }
+                self.pop_scope();
+                self.loop_depth -= 1;
+            }
+            StmtKind::Repeat { kind, body } => {
+                self.push_scope();
+                match kind {
+                    RepeatKind::Times { count } => {
+                        let ct = self.check_expr(count);
+                        if !ct.is_int() {
+                            self.diags.push(Diagnostic::error(
+                                count.span.clone(),
+                                format!("repeat count must be an integer, got {}", ct.display_name()),
+                            ));
+                        }
+                    }
+                    RepeatKind::Range { var, start, end } => {
+                        let st = self.check_expr(start);
+                        let et = self.check_expr(end);
+                        if !st.is_int() || !et.is_int() {
+                            self.diags.push(Diagnostic::error(
+                                stmt.span.clone(),
+                                "repeat range bounds must be integers",
+                            ));
+                        }
+                        self.define_var(var.clone(), Type::Int64, false);
+                    }
+                    RepeatKind::In { var, iterable } => {
+                        let it = self.check_expr(iterable);
+                        match it {
+                            Type::List(elem) => {
+                                self.define_var(var.clone(), *elem, false);
+                            }
+                            other => {
+                                self.diags.push(Diagnostic::error(
+                                    iterable.span.clone(),
+                                    format!("repeat ... in requires a list, got {}", other.display_name()),
+                                ));
+                                self.define_var(var.clone(), Type::Int64, false);
+                            }
+                        }
+                    }
+                }
+                self.loop_depth += 1;
+                for s in body {
+                    self.check_stmt(s);
+                }
+                self.loop_depth -= 1;
+                self.pop_scope();
+            }
+            StmtKind::Memory { size, name, body } => {
+                let st = self.check_expr(size);
+                if !st.is_int() {
+                    self.diags.push(Diagnostic::error(
+                        size.span.clone(),
+                        format!("memory size must be an integer, got {}", st.display_name()),
+                    ));
+                }
+                self.push_scope();
+                self.define_var(name.clone(), Type::Mem, false);
+                for s in body {
+                    self.check_stmt(s);
+                }
+                self.pop_scope();
+            }
+            StmtKind::Expr(e) => {
+                self.check_expr(e);
+            }
+        }
+    }
+}
+
+pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
+    let mut c = Checker::new();
+
+    // Pass 1: register all groups, functions, external declarations, and top-level constants.
+    for stmt in &program.statements {
+        match &stmt.kind {
+            StmtKind::Group { name, fields } => {
+                c.groups.insert(name.clone(), fields.clone());
+            }
+            StmtKind::Fn { name, params, return_type, .. } => {
+                c.fns.insert(
+                    name.clone(),
+                    FnSig {
+                        params: params.iter().map(|p| p.ty.clone()).collect(),
+                        return_type: return_type.clone(),
+                    },
+                );
+            }
+            StmtKind::External { name, params, return_type } => {
+                c.fns.insert(
+                    name.clone(),
+                    FnSig {
+                        params: params.iter().map(|p| p.ty.clone()).collect(),
+                        return_type: return_type.clone(),
+                    },
+                );
+            }
+            StmtKind::Let { name, is_const: true, annotation, value } => {
+                let ty = annotation.clone().unwrap_or_else(|| c.check_expr(value));
+                c.consts.insert(name.clone(), ty);
+            }
+            _ => {}
+        }
+    }
+
+    // Validate group field types now that all group names are known.
+    let all_groups: Vec<(String, Vec<GroupField>)> =
+        c.groups.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    for (_, fields) in all_groups {
+        for f in fields {
+            c.validate_type_exists(&f.ty, &f.span);
+        }
+    }
+
+    // Pass 2: check all function bodies and validate external signatures.
+    for stmt in &program.statements {
+        match &stmt.kind {
+            StmtKind::External { params, return_type, .. } => {
+                for p in params {
+                    c.validate_type_exists(&p.ty, &p.span);
+                }
+                c.validate_type_exists(return_type, &stmt.span);
+            }
+            StmtKind::Fn { params, return_type, body, .. } => {
+                for p in params {
+                    c.validate_type_exists(&p.ty, &p.span);
+                }
+                c.validate_type_exists(return_type, &stmt.span);
+                c.in_fn = true;
+                c.current_ret = return_type.clone();
+                c.loop_depth = 0;
+                c.scopes = vec![HashMap::new()];
+                for p in params {
+                    c.define_var(p.name.clone(), p.ty.clone(), false);
+                }
+                for s in body {
+                    c.check_stmt(s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 3: check all top-level statements in main scope.
+    c.in_fn = false;
+    c.current_ret = Type::Void;
+    c.loop_depth = 0;
+    c.scopes = vec![HashMap::new()];
+    for stmt in &program.statements {
+        if !matches!(
+            stmt.kind,
+            StmtKind::Fn { .. }
+                | StmtKind::Group { .. }
+                | StmtKind::External { .. }
+                | StmtKind::Link(_)
+                | StmtKind::Use(_)
+        ) {
+            c.check_stmt(stmt);
+        }
+    }
+
+    if c.diags.is_empty() {
+        Ok(())
+    } else {
+        Err(c.diags)
+    }
+}

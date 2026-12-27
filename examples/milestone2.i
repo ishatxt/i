@@ -9,13 +9,17 @@ say nums.len
 repeat item in nums:
     say item
 
-# 2. Custom Data Groups (Structs)
+last = nums.pop()
+say last
+say nums.len
+
+# 2. Custom Data Groups (Structs, named args in any order)
 group Player:
     name: str
     hp: int32
     speed: float64
 
-hero = Player(name: "Alex", hp: 100, speed: 5.5)
+hero = Player(speed: 5.5, name: "Alex", hp: 100)
 hero.hp -= 10
 say "{hero.name} has {hero.hp} HP"
 
