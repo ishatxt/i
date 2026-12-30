@@ -45,6 +45,8 @@ fn lookup_keyword(word: &str) -> Option<TokenKind> {
         "fuzz" => Some(TokenKind::Fuzz),
         "with" => Some(TokenKind::With),
         "expect" => Some(TokenKind::Expect),
+        "parallel" => Some(TokenKind::Parallel),
+        "task" => Some(TokenKind::Task),
         "int8" | "int16" | "int32" | "int64" | "uint8" | "uint32" | "uint64" | "float32"
         | "float64" | "bool" | "str" | "void" => Some(TokenKind::TypeName(word.to_string())),
         _ => None,
@@ -341,14 +343,32 @@ fn tokenize_with_offset(
             if ch == '"' {
                 let mut end = i + 1;
                 let mut closed = false;
+                let mut interp_depth = 0usize;
+                let mut in_nested_str = false;
                 while end < chars.len() {
-                    if chars[end] == '\\' && end + 1 < chars.len() {
+                    let c = chars[end];
+                    if c == '\\' && end + 1 < chars.len() {
                         end += 2;
                         continue;
                     }
-                    if chars[end] == '"' {
-                        closed = true;
-                        break;
+                    if interp_depth == 0 {
+                        if c == '{' {
+                            interp_depth = 1;
+                        } else if c == '"' {
+                            closed = true;
+                            break;
+                        }
+                    } else if in_nested_str {
+                        if c == '"' {
+                            in_nested_str = false;
+                        }
+                    } else {
+                        match c {
+                            '"' => in_nested_str = true,
+                            '{' => interp_depth += 1,
+                            '}' => interp_depth -= 1,
+                            _ => {}
+                        }
                     }
                     end += 1;
                 }
@@ -450,6 +470,7 @@ fn tokenize_with_offset(
                 ':' => Some(TokenKind::Colon),
                 ',' => Some(TokenKind::Comma),
                 '.' => Some(TokenKind::Dot),
+                '@' => Some(TokenKind::AtSign),
                 '(' => {
                     delim_depth += 1;
                     Some(TokenKind::LParen)

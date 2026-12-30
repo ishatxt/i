@@ -1,6 +1,7 @@
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, Effect, Expr, ExprKind, FuzzParam, GroupField, InterpPart,
-    NamedArg, Param, Program, RepeatKind, Stmt, StmtKind, Type, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, DeriveTrait, Effect, Expr, ExprKind, FuzzParam, GroupField,
+    InterpPart, MockKind, NamedArg, Param, Program, RepeatKind, Stmt, StmtKind, TaskStmt, Type,
+    UnaryOp,
 };
 use crate::error::Diagnostic;
 use crate::lexer;
@@ -260,6 +261,123 @@ impl<'a> Parser<'a> {
         Some(effects)
     }
 
+    fn parse_derives(&mut self) -> Option<Vec<DeriveTrait>> {
+        self.pos += 1; // consume '@'
+        let name_tok = self.peek(0).clone();
+        match &name_tok.kind {
+            TokenKind::Ident(s) if s == "derive" => {
+                self.pos += 1;
+            }
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(
+                        name_tok.span.clone(),
+                        format!("unknown attribute '@{}'", name_tok.lexeme),
+                    )
+                    .with_hint("Use '@derive(eq, show, json)' directly above a 'group' definition."),
+                );
+                return None;
+            }
+        }
+        if !matches!(self.peek(0).kind, TokenKind::LParen) {
+            let bad = self.peek(0).clone();
+            self.diags.push(
+                Diagnostic::error(bad.span.clone(), "expected '(' after '@derive'")
+                    .with_hint("Write derives like: @derive(eq, show, json)"),
+            );
+            return None;
+        }
+        self.pos += 1;
+        let mut derives = Vec::new();
+        while !self.is_eof() && !matches!(self.peek(0).kind, TokenKind::RParen) {
+            let tok = self.peek(0).clone();
+            let tname = match &tok.kind {
+                TokenKind::Ident(s) => Some(s.as_str()),
+                _ => None,
+            };
+            match tname.and_then(DeriveTrait::from_name) {
+                Some(dt) => {
+                    self.pos += 1;
+                    if !derives.contains(&dt) {
+                        derives.push(dt);
+                    }
+                }
+                None => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            tok.span.clone(),
+                            format!("unknown derive trait {}", tok.kind.describe()),
+                        )
+                        .with_hint("Supported @derive traits are: eq, show, json."),
+                    );
+                    return None;
+                }
+            }
+            if matches!(self.peek(0).kind, TokenKind::Comma) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if matches!(self.peek(0).kind, TokenKind::RParen) {
+            self.pos += 1;
+        } else {
+            let bad = self.peek(0).clone();
+            self.diags.push(
+                Diagnostic::error(bad.span.clone(), "expected ')' to close '@derive(...)'"),
+            );
+            return None;
+        }
+        self.expect_newline_or_eof();
+        self.skip_newlines();
+        Some(derives)
+    }
+
+    fn parse_group_stmt(&mut self, derives: Vec<DeriveTrait>, start_span: Span) -> Option<Stmt> {
+        self.pos += 1; // consume 'group'
+        let (name, _) = self.expect_ident("group name")?;
+        self.expect_colon();
+        if matches!(self.peek(0).kind, TokenKind::Newline) {
+            self.pos += 1;
+        }
+        self.skip_newlines();
+        if !matches!(self.peek(0).kind, TokenKind::Indent) {
+            let bad = self.peek(0).clone();
+            self.diags.push(
+                Diagnostic::error(bad.span.clone(), "expected indented group fields")
+                    .with_hint("Indent each field by 4 spaces, for example:    hp: int32"),
+            );
+            return None;
+        }
+        self.pos += 1;
+        let mut fields = Vec::new();
+        self.skip_newlines();
+        while !self.is_eof() && !matches!(self.peek(0).kind, TokenKind::Dedent) {
+            let Some((fname, fspan)) = self.expect_ident("field name") else {
+                self.sync_line();
+                self.skip_newlines();
+                continue;
+            };
+            if !self.expect_colon() {
+                self.sync_line();
+                self.skip_newlines();
+                continue;
+            }
+            if let Some(fty) = self.parse_type() {
+                fields.push(GroupField { name: fname, ty: fty, span: fspan });
+            }
+            self.expect_newline_or_eof();
+            self.skip_newlines();
+        }
+        if matches!(self.peek(0).kind, TokenKind::Dedent) {
+            self.pos += 1;
+        }
+        Some(Stmt {
+            kind: StmtKind::Group { name, derives, fields },
+            span: start_span,
+        })
+    }
+
     pub fn parse_program(&mut self) -> Program {
         let mut statements = Vec::new();
         self.skip_newlines();
@@ -411,9 +529,62 @@ impl<'a> Parser<'a> {
                 let body = self.parse_block();
                 Some(Stmt { kind: StmtKind::Fuzz { name, params, body }, span: tok.span })
             }
-            TokenKind::Group => {
+            TokenKind::AtSign => {
+                let derives = self.parse_derives()?;
+                if !matches!(self.peek(0).kind, TokenKind::Group) {
+                    let bad = self.peek(0).clone();
+                    self.diags.push(
+                        Diagnostic::error(
+                            bad.span.clone(),
+                            format!("expected 'group' after '@derive(...)' (got {})", bad.kind.describe()),
+                        )
+                        .with_hint("Place '@derive(eq, show, json)' directly above a 'group' definition."),
+                    );
+                    return None;
+                }
+                self.parse_group_stmt(derives, tok.span)
+            }
+            TokenKind::Group => self.parse_group_stmt(Vec::new(), tok.span),
+            TokenKind::With => {
                 self.pos += 1;
-                let (name, _) = self.expect_ident("group name")?;
+                let mock_tok = self.peek(0).clone();
+                match &mock_tok.kind {
+                    TokenKind::Ident(s) if s == "mock" => {
+                        self.pos += 1;
+                    }
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                mock_tok.span.clone(),
+                                format!("expected 'mock' after 'with' (got {})", mock_tok.kind.describe()),
+                            )
+                            .with_hint("Use 'with mock files:' or 'with mock io:'."),
+                        );
+                        return None;
+                    }
+                }
+                let kind_tok = self.peek(0).clone();
+                let kind_name = match &kind_tok.kind {
+                    TokenKind::Ident(s) => Some(s.as_str()),
+                    _ => None,
+                };
+                let Some(kind) = kind_name.and_then(MockKind::from_name) else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            kind_tok.span.clone(),
+                            format!("expected 'files' or 'io' after 'with mock' (got {})", kind_tok.kind.describe()),
+                        )
+                        .with_hint("Supported mocks are: 'with mock files:' and 'with mock io:'."),
+                    );
+                    return None;
+                };
+                self.pos += 1;
+                self.expect_colon();
+                let body = self.parse_block();
+                Some(Stmt { kind: StmtKind::WithMock { kind, body }, span: tok.span })
+            }
+            TokenKind::Parallel => {
+                self.pos += 1;
                 self.expect_colon();
                 if matches!(self.peek(0).kind, TokenKind::Newline) {
                     self.pos += 1;
@@ -422,27 +593,50 @@ impl<'a> Parser<'a> {
                 if !matches!(self.peek(0).kind, TokenKind::Indent) {
                     let bad = self.peek(0).clone();
                     self.diags.push(
-                        Diagnostic::error(bad.span.clone(), "expected indented group fields")
-                            .with_hint("Indent each field by 4 spaces, for example:    hp: int32"),
+                        Diagnostic::error(bad.span.clone(), "expected indented 'task' statements inside 'parallel:'")
+                            .with_hint("Indent each task by 4 spaces, for example:    task a = work(1)"),
                     );
                     return None;
                 }
                 self.pos += 1;
-                let mut fields = Vec::new();
+                let mut tasks = Vec::new();
                 self.skip_newlines();
                 while !self.is_eof() && !matches!(self.peek(0).kind, TokenKind::Dedent) {
-                    let Some((fname, fspan)) = self.expect_ident("field name") else {
-                        self.sync_line();
-                        self.skip_newlines();
-                        continue;
-                    };
-                    if !self.expect_colon() {
+                    let t_tok = self.peek(0).clone();
+                    if !matches!(t_tok.kind, TokenKind::Task) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                t_tok.span.clone(),
+                                format!("only 'task' statements are allowed inside 'parallel:' (got {})", t_tok.kind.describe()),
+                            )
+                            .with_hint("Write concurrent work as: task name = compute(arg)"),
+                        );
                         self.sync_line();
                         self.skip_newlines();
                         continue;
                     }
-                    if let Some(fty) = self.parse_type() {
-                        fields.push(GroupField { name: fname, ty: fty, span: fspan });
+                    self.pos += 1;
+                    let Some((tname, tspan)) = self.expect_ident("task result name") else {
+                        self.sync_line();
+                        self.skip_newlines();
+                        continue;
+                    };
+                    if !matches!(self.peek(0).kind, TokenKind::Eq) {
+                        let bad = self.peek(0).clone();
+                        self.diags.push(
+                            Diagnostic::error(
+                                bad.span.clone(),
+                                format!("expected '=' after task name '{tname}' (got {})", bad.kind.describe()),
+                            )
+                            .with_hint("Write tasks as: task a = heavy_sum(100)"),
+                        );
+                        self.sync_line();
+                        self.skip_newlines();
+                        continue;
+                    }
+                    self.pos += 1;
+                    if let Some(call) = self.parse_expr() {
+                        tasks.push(TaskStmt { name: tname, call, span: tspan });
                     }
                     self.expect_newline_or_eof();
                     self.skip_newlines();
@@ -450,7 +644,7 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek(0).kind, TokenKind::Dedent) {
                     self.pos += 1;
                 }
-                Some(Stmt { kind: StmtKind::Group { name, fields }, span: tok.span })
+                Some(Stmt { kind: StmtKind::Parallel { tasks }, span: tok.span })
             }
             TokenKind::Memory => {
                 self.pos += 1;

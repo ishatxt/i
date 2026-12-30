@@ -109,6 +109,34 @@ impl RuntimeDecls {
         self.declare_once("time", "i64", "ptr");
     }
 
+    pub fn declare_strstr(&mut self) {
+        self.declare_once("strstr", "ptr", "ptr, ptr");
+    }
+
+    pub fn declare_strncmp(&mut self) {
+        self.declare_once("strncmp", "i32", "ptr, ptr, i64");
+    }
+
+    pub fn declare_pthread_create(&mut self) {
+        self.declare_once("pthread_create", "i32", "ptr, ptr, ptr, ptr");
+    }
+
+    pub fn declare_pthread_join(&mut self) {
+        self.declare_once("pthread_join", "i32", "i64, ptr");
+    }
+
+    pub fn declare_create_thread(&mut self) {
+        self.declare_once("CreateThread", "ptr", "ptr, i64, ptr, ptr, i32, ptr");
+    }
+
+    pub fn declare_wait_for_single_object(&mut self) {
+        self.declare_once("WaitForSingleObject", "i32", "ptr, i32");
+    }
+
+    pub fn declare_close_handle(&mut self) {
+        self.declare_once("CloseHandle", "i32", "ptr");
+    }
+
     pub fn write_to(&self, out: &mut String) {
         for line in &self.lines {
             let _ = writeln!(out, "{line}");
@@ -121,9 +149,19 @@ pub enum BuiltinKind {
     AppendFile,
     ReadFile,
     FileExists,
+    MockOutput,
     ToInt,
     ToFloat,
     ToStr,
+    ToJson,
+    Contains,
+    StartsWith,
+    EndsWith,
+    Trim,
+    Replace,
+    Split,
+    MatchPattern,
+    JsonGet,
     Abs,
     Min,
     Max,
@@ -137,9 +175,19 @@ pub fn lookup_builtin(name: &str) -> Option<BuiltinKind> {
         "append_file" => Some(BuiltinKind::AppendFile),
         "read_file" => Some(BuiltinKind::ReadFile),
         "file_exists" => Some(BuiltinKind::FileExists),
+        "mock_output" => Some(BuiltinKind::MockOutput),
         "to_int" => Some(BuiltinKind::ToInt),
         "to_float" => Some(BuiltinKind::ToFloat),
         "to_str" => Some(BuiltinKind::ToStr),
+        "to_json" => Some(BuiltinKind::ToJson),
+        "contains" => Some(BuiltinKind::Contains),
+        "starts_with" => Some(BuiltinKind::StartsWith),
+        "ends_with" => Some(BuiltinKind::EndsWith),
+        "trim" => Some(BuiltinKind::Trim),
+        "replace" => Some(BuiltinKind::Replace),
+        "split" => Some(BuiltinKind::Split),
+        "match_pattern" => Some(BuiltinKind::MatchPattern),
+        "json_get" => Some(BuiltinKind::JsonGet),
         "abs" => Some(BuiltinKind::Abs),
         "min" => Some(BuiltinKind::Min),
         "max" => Some(BuiltinKind::Max),
@@ -154,9 +202,19 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "append_file",
     "read_file",
     "file_exists",
+    "mock_output",
     "to_int",
     "to_float",
     "to_str",
+    "to_json",
+    "contains",
+    "starts_with",
+    "ends_with",
+    "trim",
+    "replace",
+    "split",
+    "match_pattern",
+    "json_get",
     "abs",
     "min",
     "max",

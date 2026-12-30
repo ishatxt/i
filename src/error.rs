@@ -300,7 +300,7 @@ pub fn print_version(version: &str) {
 pub fn print_prompt() {
     print!(
         "{}",
-        r#"# I Programming Language v2.0.0 — Compact AI/LLM Specification
+        r#"# I Programming Language v4.0.0 — Compact AI/LLM Specification
 
 ## Core Syntax Rules
 - File extension: `.i`. Indentation-based (4 spaces), `#` comments, no semicolons, no curly braces.
@@ -323,9 +323,42 @@ pub fn print_prompt() {
   - `files`: `write_file`, `append_file`, `read_file`, `file_exists`
   - `memory`: `memory N bytes as buf:`, `address of`, `value at`
   - `ffi`: calling `external to` C functions
-  Example: `to save(path: str, n: int64) needs files, io:`
 - Effect propagation: calling a function with effect `E` requires the caller to also declare `needs E`.
 - Top-level `main`, `test`, and `fuzz` blocks allow all effects implicitly.
+
+## Effect Mocking (`with mock files` / `with mock io`)
+```
+test "save_score writes without touching disk":
+    with mock files:
+        save_score("score.txt", 42)
+        expect file_exists("score.txt")
+        expect read_file("score.txt") == "42"
+    with mock io:
+        say "hello"
+        expect contains(mock_output(), "hello")
+```
+- Deterministic in-memory mocks, auto-cleared on normal exit, `break`, `continue`, `give`, `fail`, `try` error, or `expect` failure.
+
+## Compile-Time `@derive(eq, show, json)`
+```
+@derive(eq, show, json)
+group User:
+    name: str
+    age: int64
+```
+- `eq`: enables `==` and `!=` comparing every field (`strcmp` for `str`).
+- `show`: enables `to_str(u)` and `{u}` formatted as `User(name: Ada, age: 20)`.
+- `json`: enables `to_json(u) -> str` emitting valid escaped JSON.
+
+## Structured Concurrency (`parallel:` & `task`)
+```
+parallel:
+    task left = compute(10)
+    task right = compute(20)
+say left + right
+```
+- Tasks must call pure functions (no `needs` effects, no conflicting `move` or `address of`).
+- Auto-joins all tasks at end of block and exposes task names in the enclosing scope.
 
 ## Checked Errors (`can fail`, `fail`, `try`, `or`)
 ```
@@ -333,26 +366,22 @@ to divide(a: int64, b: int64) -> int64 can fail:
     if b == 0:
         fail "cannot divide by zero"
     give a / b
-
-safe = divide(10, 0) or 0          # fallback (short-circuits)
-to calc(x: int64) -> int64 can fail:
-    v = try divide(100, x)          # propagate error
-    give v + 1
-ans = try calc(5)                   # top-level try prints runtime error & exits 1
+safe = divide(10, 0) or 0
+v = try divide(100, 5)
 ```
-- Calling a `can fail` function without `try` or `or` is a compile error.
 
-## Lifetime-Free Ownership (`move`) & Escape Guard
-- `owned = move nums` transfers ownership of `list`, `memory`, or `group` values.
-- Using a moved variable is a compile error citing the move line; reassigning restores ownership.
-- Returning a pointer to a local variable or `memory` block (`give address of local`) is rejected.
-
-## Data, Memory, Pointers, Imports & FFI
+## Ownership (`move`), Data, Memory, Pointers, Imports & FFI
+- `owned = move nums` transfers ownership; using a moved variable is a compile error.
 - Lists: `nums = [10, 20]`, `nums.add(30)`, `last = nums.pop()`, `nums[0]`, `nums.len`.
-- Groups (structs): `group Player:` with indented `field: type`, construct with named args `Player(name: "Alex", hp: 100)`.
-- Scoped memory: `memory 1024 bytes as box:` (auto-freed on normal exit, `break`, `continue`, and `give`).
-- Pointers: `p: ptr of int64 = address of score`, `value at p`, `value at p = 99`, `p[0]`, `null`.
-- Imports & FFI: `use "math_utils.i"`, `link "m"`, `external to sqrt(x: float64) -> float64`.
+- Scoped memory: `memory 1024 bytes as box:` (auto-freed on every exit).
+- Pointers: `p: ptr of int64 = address of score`, `value at p`, `null`.
+- Imports & packages: `use "math_utils.i"`, `use "dep_name"` (via `i.toml` / `.i-packages/`).
+- FFI: `link "m"`, `external to sqrt(x: float64) -> float64`.
+
+## Stdlib Helpers
+- Strings: `contains(s, sub)`, `starts_with(s, prefix)`, `ends_with(s, suffix)`, `trim(s)`, `replace(s, old, new)`, `split(s, delim) -> list of str`.
+- Matching & JSON: `match_pattern(text, pattern)` (`*`, `?`, `^`, `$`), `json_get(json, key) -> str can fail`, `to_json(x)`.
+- I/O & conversion: `say`, `ask`, `write_file`, `append_file`, `read_file`, `file_exists`, `mock_output()`, `to_int`, `to_float`, `to_str`, `abs`, `min`, `max`, `time_ms`, `exit`.
 
 ## Built-in Verification
 ```
@@ -362,15 +391,15 @@ test "addition works":
 fuzz "adding zero is identity" with x: int64:
     expect add(x, 0) == x
 ```
-- Fuzz param types: `int64`, `int32`, `uint8`, `float64`, `bool`.
 
 ## CLI Commands
 - `i new <name>` — create starter project
-- `i run <file.i>` — compile (`clang -O3`) and execute (ignores `test`/`fuzz`)
+- `i run <file.i>` — compile (`clang -O3`) and execute
 - `i build <file.i> [-o <out>] [--debug] [--wasm]` — build native binary or WebAssembly
 - `i test <file.i> [--no-cache]` — run all `test` blocks (cached in `.i-cache/`)
 - `i fuzz <file.i> [--runs N]` — fuzz all `fuzz` blocks (default N=200)
-- `i check <file.i> [--json] [--no-cache]` — check types/effects/errors/moves (JSON for agents)
+- `i check <file.i> [--json] [--no-cache]` — check syntax/types/effects/errors/moves
+- `i add <name> --path <dir>` | `i add <git_url>` | `i remove <name>` — manage packages (`i.toml` / `i.lock`)
 - `i ir <file.i>` | `i ast <file.i>` | `i fmt <file.i>` | `i prompt` | `i --version`
 "#
     );
@@ -394,6 +423,9 @@ pub fn print_help(version: &str) {
     println!("  {}  Run built-in test blocks", paint(CYAN_BOLD, "i test <file.i> [--no-cache]                "));
     println!("  {}  Run built-in fuzz blocks (default 200)", paint(CYAN_BOLD, "i fuzz <file.i> [--runs N]                  "));
     println!("  {}  Check syntax, types, effects & ownership", paint(CYAN_BOLD, "i check <file.i> [--json] [--no-cache]      "));
+    println!("  {}  Add local path dependency to i.toml", paint(CYAN_BOLD, "i add <name> --path <dir>                   "));
+    println!("  {}  Clone git package into .i-packages/", paint(CYAN_BOLD, "i add <git_url>                             "));
+    println!("  {}  Remove dependency from i.toml & lock", paint(CYAN_BOLD, "i remove <name>                             "));
     println!("  {}  Print generated LLVM IR to stdout", paint(CYAN_BOLD, "i ir <file.i>                               "));
     println!("  {}  Pretty-print parsed AST to stdout", paint(CYAN_BOLD, "i ast <file.i>                              "));
     println!("  {}  Format source with 4-space indent", paint(CYAN_BOLD, "i fmt <file.i>                              "));

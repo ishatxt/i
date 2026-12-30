@@ -28,6 +28,12 @@ mod formatter;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/cache.rs"]
 mod cache;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/pkg.rs"]
+mod pkg;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/runtime_ir.rs"]
+mod runtime_ir;
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -349,11 +355,14 @@ fn v2_wasm_ir_and_prompt() {
     let out = Command::new(bin_path()).arg("prompt").output().expect("run i prompt");
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("v2.0.0"));
+    assert!(text.contains("v4.0.0"));
     assert!(text.contains("needs"));
     assert!(text.contains("can fail"));
     assert!(text.contains("move"));
     assert!(text.contains("fuzz"));
+    assert!(text.contains("with mock files"));
+    assert!(text.contains("@derive"));
+    assert!(text.contains("parallel:"));
 }
 
 #[test]
@@ -451,3 +460,253 @@ fn e2e_v2_ai_era_run_test_and_fuzz() {
     assert!(bf_stdout.contains("counterexample"), "got: {bf_stdout}");
     assert!(bf_stdout.contains("x = 0"), "got: {bf_stdout}");
 }
+
+#[test]
+fn v4_version_and_help() {
+    let v = Command::new(bin_path()).arg("--version").output().expect("version");
+    assert!(v.status.success());
+    assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), "I Programming Language v4.0.0");
+
+    let h = Command::new(bin_path()).arg("--help").output().expect("help");
+    assert!(h.status.success());
+    let ht = String::from_utf8_lossy(&h.stdout);
+    assert!(ht.contains("i add <name> --path <dir>"));
+    assert!(ht.contains("i remove <name>"));
+}
+
+#[test]
+fn v4_derive_pass_and_missing_derive_errors() {
+    let ok = "\
+@derive(eq, show, json)
+group User:
+    name: str
+    age: int64
+
+u1 = User(name: \"Ada\", age: 20)
+u2 = User(name: \"Ada\", age: 20)
+if u1 == u2:
+    say \"ok {u1}\"
+say to_json(u1)
+";
+    let prog = check_source(ok).expect("derived group should pass");
+    let ir = codegen::emit_llvm_ir(&prog);
+    assert!(ir.contains("@__i_eq_User("));
+    assert!(ir.contains("@__i_show_User("));
+    assert!(ir.contains("@__i_json_User("));
+    assert!(ir.contains("@__i_json_escape("));
+    assert!(!ir.contains("i8*"));
+
+    let missing_json = "\
+group User:
+    name: str
+u = User(name: \"Ada\")
+say to_json(u)
+";
+    let err_j = check_source(missing_json).expect_err("missing json derive must fail");
+    assert!(err_j.iter().any(|d| d.hint.as_deref().unwrap_or("").contains("@derive(json)")));
+
+    let missing_eq = "\
+group Point:
+    x: int64
+a = Point(x: 1)
+b = Point(x: 2)
+say a == b
+";
+    let err_e = check_source(missing_eq).expect_err("missing eq derive must fail");
+    assert!(err_e.iter().any(|d| d.hint.as_deref().unwrap_or("").contains("@derive(eq)")));
+
+    let missing_show = "\
+group Item:
+    id: int64
+it = Item(id: 7)
+say \"{it}\"
+";
+    let err_s = check_source(missing_show).expect_err("missing show derive must fail");
+    assert!(err_s.iter().any(|d| d.hint.as_deref().unwrap_or("").contains("@derive(show)")));
+}
+
+#[test]
+fn v4_parallel_errors_and_cross_platform_ir() {
+    // Reject impure task calling a function with `needs io`
+    let impure = "\
+to noisy() -> int64 needs io:
+    say \"hi\"
+    give 1
+parallel:
+    task a = noisy()
+";
+    assert!(check_source(impure).is_err(), "impure parallel task must be rejected");
+
+    // Reject duplicate task names
+    let dup = "\
+to id(x: int64) -> int64:
+    give x
+parallel:
+    task a = id(1)
+    task a = id(2)
+";
+    assert!(check_source(dup).is_err(), "duplicate task names must be rejected");
+
+    // Reject conflicting `address of` across sibling tasks
+    let race = "\
+to read_ptr(p: ptr of int64) -> int64:
+    give 0
+x: int64 = 42
+parallel:
+    task a = read_ptr(address of x)
+    task b = read_ptr(address of x)
+";
+    assert!(check_source(race).is_err(), "conflicting address of across tasks must be rejected");
+
+    // Reject conflicting `move` across sibling tasks
+    let move_race = "\
+to take_list(xs: list of int64) -> int64:
+    give xs.len
+nums = [1, 2, 3]
+parallel:
+    task a = take_list(move nums)
+    task b = take_list(move nums)
+";
+    assert!(check_source(move_race).is_err(), "conflicting move across tasks must be rejected");
+
+    // Verify Unix pthread IR and Windows CreateThread IR
+    let ok = "\
+to dbl(x: int64) -> int64:
+    give x * 2
+parallel:
+    task a = dbl(10)
+    task b = dbl(20)
+say a + b
+";
+    let prog = check_source(ok).expect("valid parallel program");
+    let unix_ir = codegen::emit_llvm_ir_for_target(&prog, codegen::CompileMode::Normal, false);
+    assert!(unix_ir.contains("@pthread_create"));
+    assert!(unix_ir.contains("@pthread_join"));
+    assert!(unix_ir.contains("@__i_thunk_0"));
+    assert!(!unix_ir.contains("i8*"));
+
+    let win_ir = codegen::emit_llvm_ir_for_target(&prog, codegen::CompileMode::Normal, true);
+    assert!(win_ir.contains("@CreateThread"));
+    assert!(win_ir.contains("@WaitForSingleObject"));
+    assert!(win_ir.contains("@CloseHandle"));
+    assert!(!win_ir.contains("i8*"));
+}
+
+#[test]
+fn v4_effect_mocking_and_stdlib_ir() {
+    let src = "\
+to save_score(path: str, score: int64) needs files:
+    write_file(path, to_str(score))
+test \"mocks and stdlib\":
+    with mock files:
+        save_score(\"s.txt\", 42)
+        expect file_exists(\"s.txt\")
+        expect read_file(\"s.txt\") == \"42\"
+    with mock io:
+        say \"hello\"
+        expect contains(mock_output(), \"hello\")
+    expect starts_with(\"abc\", \"a\")
+    expect ends_with(\"abc\", \"c\")
+    expect trim(\"  hi  \") == \"hi\"
+    expect replace(\"a-b\", \"b\", \"z\") == \"a-z\"
+    parts = split(\"x,y,z\", \",\")
+    expect parts.len == 3
+    expect match_pattern(\"v4.0.0\", \"^v4.*0$\")
+    v = json_get(\"{\\\"k\\\":\\\"val\\\"}\", \"k\") or \"\"
+    expect v == \"val\"
+";
+    let prog = check_source(src).expect("mocks + stdlib should typecheck");
+    let ir = codegen::emit_llvm_ir_for_target(&prog, codegen::CompileMode::Test, false);
+    assert!(ir.contains("@__i_mock_files_enter"));
+    assert!(ir.contains("@__i_mock_files_exit"));
+    assert!(ir.contains("@__i_mock_io_enter"));
+    assert!(ir.contains("@__i_mock_io_exit"));
+    assert!(ir.contains("@__i_str_contains"));
+    assert!(ir.contains("@__i_str_starts_with"));
+    assert!(ir.contains("@__i_str_ends_with"));
+    assert!(ir.contains("@__i_str_trim"));
+    assert!(ir.contains("@__i_str_replace"));
+    assert!(ir.contains("@__i_str_split"));
+    assert!(ir.contains("@__i_match_pattern"));
+    assert!(ir.contains("@__i_json_get"));
+    assert!(ir.contains("%struct.IList = type { ptr, i64, i64 }"));
+    assert!(!ir.contains("i8*"));
+}
+
+#[test]
+fn v4_package_manager_add_use_remove() {
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!("i_v4_pkg_test_{pid}"));
+    let _ = std::fs::remove_dir_all(&root);
+    let lib_dir = root.join("mathlib");
+    let app_dir = root.join("app");
+    std::fs::create_dir_all(&lib_dir).expect("mkdir mathlib");
+    std::fs::create_dir_all(&app_dir).expect("mkdir app");
+
+    std::fs::write(
+        lib_dir.join("lib.i"),
+        "to triple(x: int64) -> int64:\n    give x * 3\n",
+    )
+    .expect("write lib.i");
+    std::fs::write(
+        app_dir.join("main.i"),
+        "use \"mathlib\"\nsay \"triple={triple(7)}\"\n",
+    )
+    .expect("write main.i");
+
+    // i add mathlib --path ../mathlib
+    let add = Command::new(bin_path())
+        .current_dir(&app_dir)
+        .args(["add", "mathlib", "--path", "../mathlib"])
+        .output()
+        .expect("run i add --path");
+    assert!(add.status.success(), "stderr: {}", String::from_utf8_lossy(&add.stderr));
+    let manifest = std::fs::read_to_string(app_dir.join("i.toml")).expect("read i.toml");
+    assert!(manifest.contains("mathlib"));
+    assert!(app_dir.join("i.lock").is_file());
+
+    // i run main.i resolves use "mathlib"
+    let run = Command::new(bin_path())
+        .current_dir(&app_dir)
+        .args(["run", "main.i"])
+        .output()
+        .expect("run app main.i");
+    assert!(run.status.success(), "stderr: {}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"), "triple=21\n");
+
+    // i remove mathlib cleans i.toml and i.lock
+    let rem = Command::new(bin_path())
+        .current_dir(&app_dir)
+        .args(["remove", "mathlib"])
+        .output()
+        .expect("run i remove");
+    assert!(rem.status.success(), "stderr: {}", String::from_utf8_lossy(&rem.stderr));
+    let manifest_after = std::fs::read_to_string(app_dir.join("i.toml")).expect("read i.toml after");
+    assert!(!manifest_after.contains("mathlib"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_v4_blood_level_run_and_test() {
+    let (code, stdout, stderr) = run_example("examples/v4_blood_level.i", None);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("Derived equality works!"), "got: {stdout}");
+    assert!(stdout.contains("Show: User(name: Ada, age: 20)"), "got: {stdout}");
+    assert!(stdout.contains("JSON: {\"name\":\"Ada\",\"age\":20}"), "got: {stdout}");
+    assert!(stdout.contains("Parallel total:"), "got: {stdout}");
+    assert!(stdout.contains("Split (3): alpha | BETA | gamma"), "got: {stdout}");
+    assert!(stdout.contains("Starts alpha: true, Ends gamma: true"), "got: {stdout}");
+    assert!(stdout.contains("Pattern match: true"), "got: {stdout}");
+    assert!(stdout.contains("JSON name: Ada"), "got: {stdout}");
+
+    let tout = Command::new(bin_path())
+        .args(["test", "examples/v4_blood_level.i", "--no-cache"])
+        .output()
+        .expect("run i test v4_blood_level");
+    let t_stdout = String::from_utf8_lossy(&tout.stdout);
+    let t_stderr = String::from_utf8_lossy(&tout.stderr);
+    assert!(tout.status.success(), "stdout: {t_stdout}\nstderr: {t_stderr}");
+    assert!(t_stdout.contains("2 passed, 0 failed"), "got: {t_stdout}");
+}
+

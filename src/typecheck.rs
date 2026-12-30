@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, Effect, Expr, ExprKind, GroupField, InterpPart, Program,
-    RepeatKind, Stmt, StmtKind, Type, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, DeriveTrait, Effect, Expr, ExprKind, GroupField, InterpPart,
+    Program, RepeatKind, Stmt, StmtKind, Type, UnaryOp,
 };
 use crate::error::{closest_match, Diagnostic};
 use crate::stdlib::{lookup_builtin, BuiltinKind, BUILTIN_NAMES};
@@ -124,6 +124,7 @@ fn effect_reason(effect: Effect) -> &'static str {
 struct Checker {
     fns: HashMap<String, FnSig>,
     groups: HashMap<String, Vec<GroupField>>,
+    group_derives: HashMap<String, Vec<DeriveTrait>>,
     consts: HashMap<String, Type>,
     scopes: Vec<HashMap<String, VarInfo>>,
     current_ret: Type,
@@ -141,6 +142,7 @@ impl Checker {
         Self {
             fns: HashMap::new(),
             groups: HashMap::new(),
+            group_derives: HashMap::new(),
             consts: HashMap::new(),
             scopes: vec![HashMap::new()],
             current_ret: Type::Void,
@@ -151,6 +153,73 @@ impl Checker {
             in_verify: false,
             loop_depth: 0,
             diags: Vec::new(),
+        }
+    }
+
+    fn group_has_derive(&self, gname: &str, trait_: DeriveTrait) -> bool {
+        self.group_derives
+            .get(gname)
+            .map(|ds| ds.contains(&trait_))
+            .unwrap_or(false)
+    }
+
+    fn require_derive(&mut self, gname: &str, trait_: DeriveTrait, span: &Span, action: &str) {
+        if !self.group_has_derive(gname, trait_) {
+            let tname = trait_.display_name();
+            self.diags.push(
+                Diagnostic::error(
+                    span.clone(),
+                    format!("cannot {action} '{gname}' without '@derive({tname})'"),
+                )
+                .with_hint(format!(
+                    "Add '@derive({tname})' above 'group {gname}'."
+                )),
+            );
+        }
+    }
+
+    fn collect_task_conflicts(expr: &Expr, refs: &mut Vec<(String, String)>) {
+        match &expr.kind {
+            ExprKind::Move(name) => refs.push((name.clone(), "moved".to_string())),
+            ExprKind::AddressOf(target) => {
+                if let ExprKind::Ident(name) = &target.kind {
+                    refs.push((name.clone(), "shared via 'address of'".to_string()));
+                } else {
+                    Self::collect_task_conflicts(target, refs);
+                }
+            }
+            ExprKind::Call { args, .. } => {
+                for a in args {
+                    Self::collect_task_conflicts(&a.value, refs);
+                }
+            }
+            ExprKind::Binary { left, right, .. } => {
+                Self::collect_task_conflicts(left, refs);
+                Self::collect_task_conflicts(right, refs);
+            }
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Cast { expr: operand, .. }
+            | ExprKind::ValueAt(operand)
+            | ExprKind::Try(operand) => {
+                Self::collect_task_conflicts(operand, refs);
+            }
+            ExprKind::Index { target, index } => {
+                Self::collect_task_conflicts(target, refs);
+                Self::collect_task_conflicts(index, refs);
+            }
+            ExprKind::Field { target, .. } => Self::collect_task_conflicts(target, refs),
+            ExprKind::Method { target, args, .. } => {
+                Self::collect_task_conflicts(target, refs);
+                for a in args {
+                    Self::collect_task_conflicts(a, refs);
+                }
+            }
+            ExprKind::List(items) => {
+                for item in items {
+                    Self::collect_task_conflicts(item, refs);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -281,11 +350,16 @@ impl Checker {
 
     fn is_fallible_expr(&self, expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::Call { callee, .. } => self
-                .fns
-                .get(callee)
-                .map(|s| s.can_fail)
-                .unwrap_or(false),
+            ExprKind::Call { callee, .. } => {
+                if matches!(lookup_builtin(callee), Some(BuiltinKind::JsonGet)) {
+                    true
+                } else {
+                    self.fns
+                        .get(callee)
+                        .map(|s| s.can_fail)
+                        .unwrap_or(false)
+                }
+            }
             _ => false,
         }
     }
@@ -328,7 +402,10 @@ impl Checker {
             ExprKind::Interp(parts) => {
                 for p in parts {
                     if let InterpPart::Expr(e) = p {
-                        self.check_expr(e);
+                        let et = self.check_expr(e);
+                        if let Type::Group(gname) = et {
+                            self.require_derive(&gname, DeriveTrait::Show, &e.span, "format");
+                        }
                     }
                 }
                 Type::Str
@@ -510,6 +587,17 @@ impl Checker {
                         Type::Bool
                     }
                     BinaryOp::Eq | BinaryOp::Neq => {
+                        if let (Type::Group(lg), Type::Group(rg)) = (&lt, &rt) {
+                            if lg == rg {
+                                self.require_derive(
+                                    lg,
+                                    DeriveTrait::Eq,
+                                    &expr.span,
+                                    &format!("compare with '{}'", op.as_str()),
+                                );
+                                return Type::Bool;
+                            }
+                        }
                         let compatible = lt == rt
                             || (lt.is_numeric() && rt.is_numeric())
                             || (lt.is_pointer_like() && rt.is_pointer_like());
@@ -789,6 +877,15 @@ impl Checker {
 
                 // 2. Built-in stdlib function
                 if let Some(builtin) = lookup_builtin(callee) {
+                    if matches!(builtin, BuiltinKind::JsonGet) && !allow_fallible {
+                        self.diags.push(
+                            Diagnostic::error(
+                                expr.span.clone(),
+                                "call to 'json_get' can fail and must be handled",
+                            )
+                            .with_hint("Handle this with 'or <default>' or propagate it with 'try'."),
+                        );
+                    }
                     return self.check_builtin(builtin, callee, args, &expr.span);
                 }
 
@@ -957,12 +1054,139 @@ impl Checker {
                 }
                 Type::Float64
             }
+            BuiltinKind::MockOutput => {
+                self.require_effect(Effect::Io, span, "call 'mock_output'");
+                if !arg_types.is_empty() {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("mock_output() takes no arguments, got {}", arg_types.len()),
+                    ));
+                }
+                Type::Str
+            }
             BuiltinKind::ToStr => {
                 if arg_types.len() != 1 {
                     self.diags.push(Diagnostic::error(
                         span.clone(),
                         format!("to_str() expects 1 argument, got {}", arg_types.len()),
                     ));
+                } else if let Type::Group(gname) = &arg_types[0] {
+                    self.require_derive(gname, DeriveTrait::Show, &args[0].value.span, "convert to str");
+                }
+                Type::Str
+            }
+            BuiltinKind::ToJson => {
+                if arg_types.len() != 1 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("to_json() expects 1 argument, got {}", arg_types.len()),
+                    ));
+                } else if let Type::Group(gname) = &arg_types[0] {
+                    self.require_derive(gname, DeriveTrait::Json, &args[0].value.span, "serialize to JSON");
+                }
+                Type::Str
+            }
+            BuiltinKind::Contains | BuiltinKind::StartsWith | BuiltinKind::EndsWith => {
+                if arg_types.len() != 2 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("{name}() expects 2 str arguments, got {}", arg_types.len()),
+                    ));
+                } else {
+                    for idx in 0..2 {
+                        if arg_types[idx] != Type::Str {
+                            self.diags.push(Diagnostic::error(
+                                args[idx].value.span.clone(),
+                                format!("{name}() argument {} must be str, got {}", idx + 1, arg_types[idx].display_name()),
+                            ));
+                        }
+                    }
+                }
+                Type::Bool
+            }
+            BuiltinKind::Trim => {
+                if arg_types.len() != 1 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("trim() expects 1 str argument, got {}", arg_types.len()),
+                    ));
+                } else if arg_types[0] != Type::Str {
+                    self.diags.push(Diagnostic::error(
+                        args[0].value.span.clone(),
+                        format!("trim() expects str, got {}", arg_types[0].display_name()),
+                    ));
+                }
+                Type::Str
+            }
+            BuiltinKind::Replace => {
+                if arg_types.len() != 3 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("replace() expects 3 str arguments (s, old, new), got {}", arg_types.len()),
+                    ));
+                } else {
+                    for idx in 0..3 {
+                        if arg_types[idx] != Type::Str {
+                            self.diags.push(Diagnostic::error(
+                                args[idx].value.span.clone(),
+                                format!("replace() argument {} must be str, got {}", idx + 1, arg_types[idx].display_name()),
+                            ));
+                        }
+                    }
+                }
+                Type::Str
+            }
+            BuiltinKind::Split => {
+                if arg_types.len() != 2 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("split() expects 2 str arguments (s, delim), got {}", arg_types.len()),
+                    ));
+                } else {
+                    for idx in 0..2 {
+                        if arg_types[idx] != Type::Str {
+                            self.diags.push(Diagnostic::error(
+                                args[idx].value.span.clone(),
+                                format!("split() argument {} must be str, got {}", idx + 1, arg_types[idx].display_name()),
+                            ));
+                        }
+                    }
+                }
+                Type::List(Box::new(Type::Str))
+            }
+            BuiltinKind::MatchPattern => {
+                if arg_types.len() != 2 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("match_pattern() expects 2 str arguments (text, pattern), got {}", arg_types.len()),
+                    ));
+                } else {
+                    for idx in 0..2 {
+                        if arg_types[idx] != Type::Str {
+                            self.diags.push(Diagnostic::error(
+                                args[idx].value.span.clone(),
+                                format!("match_pattern() argument {} must be str, got {}", idx + 1, arg_types[idx].display_name()),
+                            ));
+                        }
+                    }
+                }
+                Type::Bool
+            }
+            BuiltinKind::JsonGet => {
+                if arg_types.len() != 2 {
+                    self.diags.push(Diagnostic::error(
+                        span.clone(),
+                        format!("json_get() expects 2 str arguments (json, key), got {}", arg_types.len()),
+                    ));
+                } else {
+                    for idx in 0..2 {
+                        if arg_types[idx] != Type::Str {
+                            self.diags.push(Diagnostic::error(
+                                args[idx].value.span.clone(),
+                                format!("json_get() argument {} must be str, got {}", idx + 1, arg_types[idx].display_name()),
+                            ));
+                        }
+                    }
                 }
                 Type::Str
             }
@@ -1464,6 +1688,110 @@ impl Checker {
                 }
                 self.pop_scope();
             }
+            StmtKind::WithMock { body, .. } => {
+                self.push_scope();
+                for s in body {
+                    self.check_stmt(s);
+                }
+                self.pop_scope();
+            }
+            StmtKind::Parallel { tasks } => {
+                let mut seen_names: HashSet<String> = HashSet::new();
+                let mut seen_shared: HashMap<String, String> = HashMap::new();
+                let mut bindings: Vec<(String, Type)> = Vec::new();
+
+                for task in tasks {
+                    if !seen_names.insert(task.name.clone()) {
+                        self.diags.push(Diagnostic::error(
+                            task.span.clone(),
+                            format!("duplicate task name '{}' in 'parallel' block", task.name),
+                        ));
+                    }
+
+                    // Ensure task calls a pure function without side effects.
+                    let mut conflict_refs = Vec::new();
+                    Self::collect_task_conflicts(&task.call, &mut conflict_refs);
+                    for (vname, reason) in conflict_refs {
+                        if let Some(prev_task) = seen_shared.get(&vname) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    task.span.clone(),
+                                    format!(
+                                        "potential data race in 'parallel' block: variable '{vname}' is {reason} in both task '{prev_task}' and task '{}'",
+                                        task.name
+                                    ),
+                                )
+                                .with_hint("Pass independent copies to sibling tasks instead of sharing mutable or moved variables."),
+                            );
+                        } else {
+                            seen_shared.insert(vname, task.name.clone());
+                        }
+                    }
+
+                    let ret_ty = match &task.call.kind {
+                        ExprKind::Call { callee, .. } => {
+                            if let Some(builtin) = lookup_builtin(callee) {
+                                if matches!(
+                                    builtin,
+                                    BuiltinKind::WriteFile
+                                        | BuiltinKind::AppendFile
+                                        | BuiltinKind::ReadFile
+                                        | BuiltinKind::FileExists
+                                        | BuiltinKind::MockOutput
+                                        | BuiltinKind::Exit
+                                ) {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            task.call.span.clone(),
+                                            format!(
+                                                "task '{}' cannot call effectful built-in '{callee}' inside 'parallel'",
+                                                task.name
+                                            ),
+                                        )
+                                        .with_hint("Tasks inside 'parallel:' may only call pure functions."),
+                                    );
+                                }
+                            } else if let Some(sig) = self.fns.get(callee).cloned() {
+                                if !sig.effects.is_empty() {
+                                    let effs = sig
+                                        .effects
+                                        .iter()
+                                        .map(|e| e.display_name())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            task.call.span.clone(),
+                                            format!(
+                                                "data race guard: task '{}' cannot call effectful function '{callee}' (needs {effs})",
+                                                task.name
+                                            ),
+                                        )
+                                        .with_hint("Only pure functions (no 'needs' effects) may run concurrently in 'parallel:'."),
+                                    );
+                                }
+                            }
+                            self.check_expr(&task.call)
+                        }
+                        _ => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    task.call.span.clone(),
+                                    format!("task '{}' must be a function call inside 'parallel'", task.name),
+                                )
+                                .with_hint("Write tasks like: task a = heavy_sum(1_000_000)"),
+                            );
+                            self.check_expr(&task.call)
+                        }
+                    };
+                    bindings.push((task.name.clone(), ret_ty));
+                }
+
+                // Make all joined task results available in the enclosing scope.
+                for (name, ty) in bindings {
+                    self.define_var(name, ty, false, false);
+                }
+            }
             StmtKind::Expr(e) => {
                 self.check_expr(e);
             }
@@ -1477,8 +1805,9 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
     // Pass 1: register groups, functions, externals, and top-level constants.
     for stmt in &program.statements {
         match &stmt.kind {
-            StmtKind::Group { name, fields } => {
+            StmtKind::Group { name, derives, fields } => {
                 c.groups.insert(name.clone(), fields.clone());
+                c.group_derives.insert(name.clone(), derives.clone());
             }
             StmtKind::Fn { name, params, return_type, effects, can_fail, .. } => {
                 c.fns.insert(

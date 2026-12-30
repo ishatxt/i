@@ -5,12 +5,42 @@ use std::path::{Path, PathBuf};
 use crate::ast::{Program, Stmt, StmtKind};
 use crate::error::Diagnostic;
 use crate::token::Span;
-use crate::{lexer, parser};
+use crate::{lexer, parser, pkg};
 
 pub struct ResolvedUnit {
     pub program: Program,
     pub sources: HashMap<String, String>,
     pub link_libs: Vec<String>,
+    pub has_parallel: bool,
+}
+
+fn stmts_have_parallel(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Parallel { .. } => return true,
+            StmtKind::If { then_body, else_ifs, else_body, .. } => {
+                if stmts_have_parallel(then_body)
+                    || else_ifs.iter().any(|(_, b)| stmts_have_parallel(b))
+                    || stmts_have_parallel(else_body)
+                {
+                    return true;
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Repeat { body, .. }
+            | StmtKind::Fn { body, .. }
+            | StmtKind::Test { body, .. }
+            | StmtKind::Fuzz { body, .. }
+            | StmtKind::Memory { body, .. }
+            | StmtKind::WithMock { body, .. } => {
+                if stmts_have_parallel(body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn load_with_imports(entry_path: &Path) -> Result<ResolvedUnit, (Vec<Diagnostic>, HashMap<String, String>)> {
@@ -37,10 +67,12 @@ pub fn load_with_imports(entry_path: &Path) -> Result<ResolvedUnit, (Vec<Diagnos
 
     if diags.is_empty() {
         imported_defs.extend(entry_stmts);
+        let has_parallel = stmts_have_parallel(&imported_defs);
         Ok(ResolvedUnit {
             program: Program { statements: imported_defs },
             sources,
             link_libs,
+            has_parallel,
         })
     } else {
         Err((diags, sources))
@@ -106,7 +138,14 @@ fn load_recursive(
     for stmt in program.statements {
         match &stmt.kind {
             StmtKind::Use(rel) => {
-                let target = base_dir.join(rel);
+                let direct = base_dir.join(rel);
+                let target = if direct.is_file() {
+                    direct
+                } else if let Some(root) = pkg::find_project_root(base_dir) {
+                    pkg::resolve_dep_entry(&root, rel).unwrap_or(direct)
+                } else {
+                    direct
+                };
                 load_recursive(
                     &target,
                     false,

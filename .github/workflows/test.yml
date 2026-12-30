@@ -42,6 +42,7 @@ jobs:
           ./target/release/i check examples/wasm_math.i
           ./target/release/i check examples/v2_ai_era.i --json
           ./target/release/i check examples/v2_ai_era.i --json
+          ./target/release/i check examples/v4_blood_level.i --json
 
       - name: Run examples/hello.i
         run: ./target/release/i run examples/hello.i
@@ -64,8 +65,14 @@ jobs:
       - name: Run examples/v2_ai_era.i
         run: ./target/release/i run examples/v2_ai_era.i
 
+      - name: Run examples/v4_blood_level.i
+        run: ./target/release/i run examples/v4_blood_level.i
+
       - name: Run built-in tests on examples/v2_ai_era.i
         run: ./target/release/i test examples/v2_ai_era.i
+
+      - name: Run built-in tests on examples/v4_blood_level.i
+        run: ./target/release/i test examples/v4_blood_level.i
 
       - name: Run built-in fuzzer on examples/v2_ai_era.i
         run: ./target/release/i fuzz examples/v2_ai_era.i --runs 200

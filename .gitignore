@@ -4,6 +4,7 @@
 *.exe
 *.wasm
 .i-cache/
+.i-packages/
 build_*
 i_milestone3_tmp.txt
 demo_app/

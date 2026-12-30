@@ -90,6 +90,8 @@ pub enum TokenKind {
     Fuzz,
     With,
     Expect,
+    Parallel,
+    Task,
 
     // Built-in type names
     TypeName(String),
@@ -119,6 +121,7 @@ pub enum TokenKind {
     RParen,
     LBracket,
     RBracket,
+    AtSign,
 }
 
 impl TokenKind {
@@ -175,6 +178,8 @@ impl TokenKind {
             TokenKind::Fuzz => "'fuzz'".to_string(),
             TokenKind::With => "'with'".to_string(),
             TokenKind::Expect => "'expect'".to_string(),
+            TokenKind::Parallel => "'parallel'".to_string(),
+            TokenKind::Task => "'task'".to_string(),
             TokenKind::TypeName(s) => format!("type '{s}'"),
             TokenKind::Plus => "'+'".to_string(),
             TokenKind::Minus => "'-'".to_string(),
@@ -200,6 +205,7 @@ impl TokenKind {
             TokenKind::RParen => "')'".to_string(),
             TokenKind::LBracket => "'['".to_string(),
             TokenKind::RBracket => "']'".to_string(),
+            TokenKind::AtSign => "'@'".to_string(),
         }
     }
 }

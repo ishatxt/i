@@ -192,6 +192,62 @@ impl Effect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeriveTrait {
+    Eq,
+    Show,
+    Json,
+}
+
+impl DeriveTrait {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "eq" => Some(Self::Eq),
+            "show" => Some(Self::Show),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Eq => "eq",
+            Self::Show => "show",
+            Self::Json => "json",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MockKind {
+    Files,
+    Io,
+}
+
+impl MockKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "files" => Some(Self::Files),
+            "io" => Some(Self::Io),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Io => "io",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskStmt {
+    pub name: String,
+    pub call: Expr,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
@@ -393,7 +449,15 @@ pub enum StmtKind {
     },
     Group {
         name: String,
+        derives: Vec<DeriveTrait>,
         fields: Vec<GroupField>,
+    },
+    WithMock {
+        kind: MockKind,
+        body: Vec<Stmt>,
+    },
+    Parallel {
+        tasks: Vec<TaskStmt>,
     },
     Memory {
         size: Expr,

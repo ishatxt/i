@@ -4,15 +4,18 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
-use crate::{ast, cache, codegen, error, formatter, resolver, typecheck};
+use crate::{ast, cache, codegen, error, formatter, pkg, resolver, typecheck};
 
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "4.0.0";
 
 pub enum CliCommand {
     Version,
     Help,
     Prompt,
     New { name: String },
+    AddPath { name: String, path: String },
+    AddGit { url: String },
+    Remove { name: String },
     Run { input: PathBuf },
     Build { input: PathBuf, output: Option<PathBuf>, debug: bool, wasm: bool },
     Ir { input: PathBuf },
@@ -36,6 +39,35 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
                 .get(2)
                 .ok_or_else(|| "Missing project name for 'i new'. Run: i new <project_name>".to_string())?;
             Ok(CliCommand::New { name: name.clone() })
+        }
+        "add" => {
+            let first = args.get(2).ok_or_else(|| {
+                "Missing dependency for 'i add'. Run: i add <name> --path <dir> or i add <git_url>"
+                    .to_string()
+            })?;
+            if let Some(flag) = args.get(3) {
+                if flag == "--path" {
+                    let dir = args
+                        .get(4)
+                        .ok_or_else(|| "Missing directory after '--path'.".to_string())?;
+                    Ok(CliCommand::AddPath {
+                        name: first.clone(),
+                        path: dir.clone(),
+                    })
+                } else {
+                    Err(format!(
+                        "Unrecognized option '{flag}' for 'i add'. Run: i add <name> --path <dir>"
+                    ))
+                }
+            } else {
+                Ok(CliCommand::AddGit { url: first.clone() })
+            }
+        }
+        "remove" => {
+            let name = args
+                .get(2)
+                .ok_or_else(|| "Missing dependency name for 'i remove'. Run: i remove <name>".to_string())?;
+            Ok(CliCommand::Remove { name: name.clone() })
         }
         "run" => {
             let input = args
@@ -206,6 +238,14 @@ fn exe_path_for(path: PathBuf) -> PathBuf {
     } else {
         path
     }
+}
+
+fn effective_link_libs(unit: &resolver::ResolvedUnit) -> Vec<String> {
+    let mut libs = unit.link_libs.clone();
+    if unit.has_parallel && !cfg!(windows) && !libs.iter().any(|l| l == "-lpthread") {
+        libs.push("-lpthread".to_string());
+    }
+    libs
 }
 
 fn invoke_clang(ll_path: &Path, bin_path: &Path, link_libs: &[String], debug: bool) -> Result<(), ()> {
@@ -392,6 +432,48 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::New { name } => {
             if create_new_project(&name).is_ok() { 0 } else { 1 }
         }
+        CliCommand::AddPath { name, path } => {
+            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let root = pkg::find_project_root(&cwd).unwrap_or(cwd);
+            match pkg::add_path_dep(&root, &name, &path) {
+                Ok(()) => {
+                    error::print_success(&format!("added local dependency '{name}' ({path}) to i.toml"));
+                    0
+                }
+                Err(msg) => {
+                    error::print_error(&msg, Some("Check the path exists and retry: i add <name> --path <dir>"));
+                    1
+                }
+            }
+        }
+        CliCommand::AddGit { url } => {
+            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let root = pkg::find_project_root(&cwd).unwrap_or(cwd);
+            match pkg::add_git_dep(&root, &url) {
+                Ok(name) => {
+                    error::print_success(&format!("installed git dependency '{name}' into .i-packages/{name}"));
+                    0
+                }
+                Err(msg) => {
+                    error::print_error(&msg, Some("Ensure git is installed and the repository URL is accessible."));
+                    1
+                }
+            }
+        }
+        CliCommand::Remove { name } => {
+            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let root = pkg::find_project_root(&cwd).unwrap_or(cwd);
+            match pkg::remove_dep(&root, &name) {
+                Ok(()) => {
+                    error::print_success(&format!("removed dependency '{name}' from i.toml and i.lock"));
+                    0
+                }
+                Err(msg) => {
+                    error::print_error(&msg, Some("Check i.toml for the exact dependency name."));
+                    1
+                }
+            }
+        }
         CliCommand::Check { input, json, no_cache } => {
             let start = Instant::now();
             match resolver::load_with_imports(&input) {
@@ -496,7 +578,8 @@ pub fn execute(cmd: CliCommand) -> i32 {
                 );
                 return 1;
             }
-            if invoke_clang(&ll_path, &bin_path, &unit.link_libs, false).is_err() {
+            let link_libs = effective_link_libs(&unit);
+            if invoke_clang(&ll_path, &bin_path, &link_libs, false).is_err() {
                 let _ = fs::remove_file(&ll_path);
                 let _ = fs::remove_file(&bin_path);
                 return 1;
@@ -568,7 +651,8 @@ pub fn execute(cmd: CliCommand) -> i32 {
                 );
                 return 1;
             }
-            if invoke_clang(&ll_path, &bin_path, &unit.link_libs, false).is_err() {
+            let link_libs = effective_link_libs(&unit);
+            if invoke_clang(&ll_path, &bin_path, &link_libs, false).is_err() {
                 let _ = fs::remove_file(&ll_path);
                 let _ = fs::remove_file(&bin_path);
                 return 1;
@@ -665,10 +749,11 @@ pub fn execute(cmd: CliCommand) -> i32 {
                 );
                 return 1;
             }
+            let link_libs = effective_link_libs(&unit);
             let res = if wasm {
                 invoke_clang_wasm(&ll_path, &bin_path)
             } else {
-                invoke_clang(&ll_path, &bin_path, &unit.link_libs, debug)
+                invoke_clang(&ll_path, &bin_path, &link_libs, debug)
             };
             let _ = fs::remove_file(&ll_path);
             if res.is_err() {
@@ -698,7 +783,8 @@ pub fn execute(cmd: CliCommand) -> i32 {
                 );
                 return 1;
             }
-            if invoke_clang(&ll_path, &bin_path, &unit.link_libs, false).is_err() {
+            let link_libs = effective_link_libs(&unit);
+            if invoke_clang(&ll_path, &bin_path, &link_libs, false).is_err() {
                 let _ = fs::remove_file(&ll_path);
                 let _ = fs::remove_file(&bin_path);
                 return 1;

@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, Expr, ExprKind, FuzzParam, GroupField, InterpPart, Program,
-    RepeatKind, Stmt, StmtKind, Type, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, DeriveTrait, Expr, ExprKind, FuzzParam, GroupField,
+    InterpPart, MockKind, Program, RepeatKind, Stmt, StmtKind, TaskStmt, Type, UnaryOp,
 };
+use crate::runtime_ir;
 use crate::stdlib::{lookup_builtin, printf_spec, BuiltinKind, RuntimeDecls};
 use crate::typecheck::promote_numeric;
 
@@ -34,11 +35,49 @@ struct LoopTarget {
     depth: usize,
 }
 
+#[derive(Clone, Copy)]
+struct MockGuard {
+    kind: MockKind,
+    loop_depth: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TestContext {
     None,
     Test,
     FuzzBody,
+}
+
+fn stmts_have_mock(stmts: &[Stmt], target: MockKind) -> bool {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::WithMock { kind, body } => {
+                if *kind == target || stmts_have_mock(body, target) {
+                    return true;
+                }
+            }
+            StmtKind::If { then_body, else_ifs, else_body, .. } => {
+                if stmts_have_mock(then_body, target)
+                    || else_ifs.iter().any(|(_, b)| stmts_have_mock(b, target))
+                    || stmts_have_mock(else_body, target)
+                {
+                    return true;
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Repeat { body, .. }
+            | StmtKind::Memory { body, .. }
+            | StmtKind::Fn { body, .. }
+            | StmtKind::Test { body, .. }
+            | StmtKind::Fuzz { body, .. } => {
+                if stmts_have_mock(body, target) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 struct Emitter {
@@ -48,13 +87,20 @@ struct Emitter {
     globals: Vec<String>,
     global_consts: HashMap<String, (String, Type)>,
     functions: Vec<String>,
+    extra_types: Vec<String>,
+    extra_functions: Vec<String>,
     entry_allocas: Vec<String>,
     body: Vec<String>,
     terminated: bool,
     scopes: Vec<HashMap<String, Slot>>,
     mem_stack: Vec<MemGuard>,
+    mock_stack: Vec<MockGuard>,
     loop_stack: Vec<LoopTarget>,
     groups: HashMap<String, Vec<GroupField>>,
+    group_derives: HashMap<String, Vec<DeriveTrait>>,
+    emitted_eq: HashSet<String>,
+    emitted_show: HashSet<String>,
+    emitted_json: HashSet<String>,
     fn_sigs: HashMap<String, (Vec<Type>, Type, bool)>,
     current_ret: Type,
     in_main: bool,
@@ -62,11 +108,26 @@ struct Emitter {
     test_ctx: TestContext,
     decls: RuntimeDecls,
     uses_list: bool,
+    uses_mock_files: bool,
+    uses_mock_io: bool,
+    uses_strdup: bool,
+    uses_contains: bool,
+    uses_starts_with: bool,
+    uses_ends_with: bool,
+    uses_trim: bool,
+    uses_replace: bool,
+    uses_split: bool,
+    uses_match_pattern: bool,
+    uses_json_escape: bool,
+    uses_json_get: bool,
+    uses_parallel: bool,
+    target_windows: bool,
+    task_count: usize,
     str_cache: HashMap<String, (String, usize)>,
 }
 
 impl Emitter {
-    fn new() -> Self {
+    fn new(target_windows: bool) -> Self {
         Self {
             reg_id: 0,
             lbl_id: 0,
@@ -74,13 +135,20 @@ impl Emitter {
             globals: Vec::new(),
             global_consts: HashMap::new(),
             functions: Vec::new(),
+            extra_types: Vec::new(),
+            extra_functions: Vec::new(),
             entry_allocas: Vec::new(),
             body: Vec::new(),
             terminated: false,
             scopes: vec![HashMap::new()],
             mem_stack: Vec::new(),
+            mock_stack: Vec::new(),
             loop_stack: Vec::new(),
             groups: HashMap::new(),
+            group_derives: HashMap::new(),
+            emitted_eq: HashSet::new(),
+            emitted_show: HashSet::new(),
+            emitted_json: HashSet::new(),
             fn_sigs: HashMap::new(),
             current_ret: Type::Int32,
             in_main: true,
@@ -88,6 +156,21 @@ impl Emitter {
             test_ctx: TestContext::None,
             decls: RuntimeDecls::new(),
             uses_list: false,
+            uses_mock_files: false,
+            uses_mock_io: false,
+            uses_strdup: false,
+            uses_contains: false,
+            uses_starts_with: false,
+            uses_ends_with: false,
+            uses_trim: false,
+            uses_replace: false,
+            uses_split: false,
+            uses_match_pattern: false,
+            uses_json_escape: false,
+            uses_json_get: false,
+            uses_parallel: false,
+            target_windows,
+            task_count: 0,
             str_cache: HashMap::new(),
         }
     }
@@ -102,11 +185,15 @@ impl Emitter {
 
     fn is_fallible_expr(&self, expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::Call { callee, .. } => self
-                .fn_sigs
-                .get(callee)
-                .map(|(_, _, can_fail)| *can_fail)
-                .unwrap_or(false),
+            ExprKind::Call { callee, .. } => {
+                if lookup_builtin(callee) == Some(BuiltinKind::JsonGet) {
+                    return true;
+                }
+                self.fn_sigs
+                    .get(callee)
+                    .map(|(_, _, can_fail)| *can_fail)
+                    .unwrap_or(false)
+            }
             _ => false,
         }
     }
@@ -157,6 +244,14 @@ impl Emitter {
     }
 
     fn emit_call_raw(&mut self, callee: &str, args: &[crate::ast::NamedArg]) -> (String, Type, bool) {
+        if lookup_builtin(callee) == Some(BuiltinKind::JsonGet) {
+            self.uses_json_get = true;
+            let (jv, _) = self.emit_expr(&args[0].value);
+            let (kv, _) = self.emit_expr(&args[1].value);
+            let r = self.next_reg();
+            self.emit(format!("{r} = call {{ i1, ptr, ptr }} @__i_json_get(ptr {jv}, ptr {kv})"));
+            return (r, Type::Str, true);
+        }
         let (params, ret, can_fail) = self
             .fn_sigs
             .get(callee)
@@ -246,6 +341,7 @@ impl Emitter {
         let err_msg = self.next_reg();
         self.emit(format!("{err_msg} = extractvalue {sty} {packed}, {err_idx}"));
         self.free_mem_from_depth(0);
+        self.exit_mocks_from_depth(0);
         if self.in_can_fail {
             let cur_ret = self.current_ret.clone();
             let repacked = self.emit_pack_err(&cur_ret, &err_msg);
@@ -398,6 +494,234 @@ impl Emitter {
         }
     }
 
+    fn exit_mocks_from_depth(&mut self, min_loop_depth: usize) {
+        let guards: Vec<MockKind> = self
+            .mock_stack
+            .iter()
+            .rev()
+            .filter(|g| g.loop_depth >= min_loop_depth)
+            .map(|g| g.kind)
+            .collect();
+        for kind in guards {
+            match kind {
+                MockKind::Files => self.emit("call void @__i_mock_files_exit()"),
+                MockKind::Io => self.emit("call void @__i_mock_io_exit()"),
+            }
+        }
+    }
+
+    fn ensure_group_eq(&mut self, gname: &str) {
+        if self.emitted_eq.contains(gname) {
+            return;
+        }
+        self.emitted_eq.insert(gname.to_string());
+        let fields = self.groups.get(gname).cloned().unwrap_or_default();
+
+        // Save current function builder state.
+        let saved_reg = self.reg_id;
+        let saved_lbl = self.lbl_id;
+        let saved_allocas = std::mem::take(&mut self.entry_allocas);
+        let saved_body = std::mem::take(&mut self.body);
+        let saved_term = self.terminated;
+
+        self.reg_id = 0;
+        self.lbl_id = 0;
+        self.terminated = false;
+
+        let sa = self.alloc_entry(&format!("%struct.{gname}"));
+        let sb = self.alloc_entry(&format!("%struct.{gname}"));
+        self.emit(format!("store %struct.{gname} %a, ptr {sa}"));
+        self.emit(format!("store %struct.{gname} %b, ptr {sb}"));
+
+        let no_lbl = self.next_lbl("eq.false");
+        for (i, field) in fields.iter().enumerate() {
+            let pa = self.next_reg();
+            let pb = self.next_reg();
+            let va = self.next_reg();
+            let vb = self.next_reg();
+            let fty = field.ty.llvm_name();
+            self.emit(format!("{pa} = getelementptr inbounds %struct.{gname}, ptr {sa}, i32 0, i32 {i}"));
+            self.emit(format!("{pb} = getelementptr inbounds %struct.{gname}, ptr {sb}, i32 0, i32 {i}"));
+            self.emit(format!("{va} = load {fty}, ptr {pa}"));
+            self.emit(format!("{vb} = load {fty}, ptr {pb}"));
+
+            let cmp = match &field.ty {
+                Type::Str => {
+                    self.decls.declare_strcmp();
+                    let diff = self.next_reg();
+                    let eq = self.next_reg();
+                    self.emit(format!("{diff} = call i32 @strcmp(ptr {va}, ptr {vb})"));
+                    self.emit(format!("{eq} = icmp eq i32 {diff}, 0"));
+                    eq
+                }
+                Type::Float32 | Type::Float64 => {
+                    let eq = self.next_reg();
+                    self.emit(format!("{eq} = fcmp oeq {fty} {va}, {vb}"));
+                    eq
+                }
+                Type::Group(sub) => {
+                    self.ensure_group_eq(sub);
+                    let eq = self.next_reg();
+                    self.emit(format!("{eq} = call i1 @__i_eq_{sub}(%struct.{sub} {va}, %struct.{sub} {vb})"));
+                    eq
+                }
+                _ => {
+                    let eq = self.next_reg();
+                    self.emit(format!("{eq} = icmp eq {fty} {va}, {vb}"));
+                    eq
+                }
+            };
+            let next_lbl = self.next_lbl("eq.next");
+            self.emit_cond_br(&cmp, &next_lbl, &no_lbl);
+            self.start_block(&next_lbl);
+        }
+        self.emit_ret("ret i1 true".to_string());
+        self.start_block(&no_lbl);
+        self.emit_ret("ret i1 false".to_string());
+
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "define internal i1 @__i_eq_{gname}(%struct.{gname} %a, %struct.{gname} %b) {{"
+        ));
+        lines.push("entry:".to_string());
+        lines.extend(self.entry_allocas.drain(..));
+        lines.extend(self.body.drain(..));
+        lines.push("}".to_string());
+        self.extra_functions.push(lines.join("\n"));
+
+        // Restore function builder state.
+        self.reg_id = saved_reg;
+        self.lbl_id = saved_lbl;
+        self.entry_allocas = saved_allocas;
+        self.body = saved_body;
+        self.terminated = saved_term;
+    }
+
+    fn ensure_group_show(&mut self, gname: &str) {
+        if self.emitted_show.contains(gname) {
+            return;
+        }
+        self.emitted_show.insert(gname.to_string());
+        let fields = self.groups.get(gname).cloned().unwrap_or_default();
+
+        let saved_reg = self.reg_id;
+        let saved_lbl = self.lbl_id;
+        let saved_allocas = std::mem::take(&mut self.entry_allocas);
+        let saved_body = std::mem::take(&mut self.body);
+        let saved_term = self.terminated;
+
+        self.reg_id = 0;
+        self.lbl_id = 0;
+        self.terminated = false;
+
+        let sv = self.alloc_entry(&format!("%struct.{gname}"));
+        self.emit(format!("store %struct.{gname} %v, ptr {sv}"));
+        let mut acc = self.str_ptr(&format!("{gname}("));
+        for (i, field) in fields.iter().enumerate() {
+            let prefix = if i == 0 {
+                format!("{}: ", field.name)
+            } else {
+                format!(", {}: ", field.name)
+            };
+            let pref_p = self.str_ptr(&prefix);
+            acc = self.emit_str_concat(acc, pref_p);
+            let fp = self.next_reg();
+            let fv = self.next_reg();
+            self.emit(format!("{fp} = getelementptr inbounds %struct.{gname}, ptr {sv}, i32 0, i32 {i}"));
+            self.emit(format!("{fv} = load {}, ptr {fp}", field.ty.llvm_name()));
+            let fs = self.emit_to_str(fv, &field.ty);
+            acc = self.emit_str_concat(acc, fs);
+        }
+        let close = self.str_ptr(")");
+        acc = self.emit_str_concat(acc, close);
+        self.emit_ret(format!("ret ptr {acc}"));
+
+        let mut lines = Vec::new();
+        lines.push(format!("define internal ptr @__i_show_{gname}(%struct.{gname} %v) {{"));
+        lines.push("entry:".to_string());
+        lines.extend(self.entry_allocas.drain(..));
+        lines.extend(self.body.drain(..));
+        lines.push("}".to_string());
+        self.extra_functions.push(lines.join("\n"));
+
+        self.reg_id = saved_reg;
+        self.lbl_id = saved_lbl;
+        self.entry_allocas = saved_allocas;
+        self.body = saved_body;
+        self.terminated = saved_term;
+    }
+
+    fn ensure_group_json(&mut self, gname: &str) {
+        if self.emitted_json.contains(gname) {
+            return;
+        }
+        self.emitted_json.insert(gname.to_string());
+        self.uses_json_escape = true;
+        let fields = self.groups.get(gname).cloned().unwrap_or_default();
+
+        let saved_reg = self.reg_id;
+        let saved_lbl = self.lbl_id;
+        let saved_allocas = std::mem::take(&mut self.entry_allocas);
+        let saved_body = std::mem::take(&mut self.body);
+        let saved_term = self.terminated;
+
+        self.reg_id = 0;
+        self.lbl_id = 0;
+        self.terminated = false;
+
+        let sv = self.alloc_entry(&format!("%struct.{gname}"));
+        self.emit(format!("store %struct.{gname} %v, ptr {sv}"));
+        let mut acc = self.str_ptr("{");
+        for (i, field) in fields.iter().enumerate() {
+            let key_hdr = if i == 0 {
+                format!("\"{}\":", field.name)
+            } else {
+                format!(",\"{}\":", field.name)
+            };
+            let kh_p = self.str_ptr(&key_hdr);
+            acc = self.emit_str_concat(acc, kh_p);
+            let fp = self.next_reg();
+            let fv = self.next_reg();
+            self.emit(format!("{fp} = getelementptr inbounds %struct.{gname}, ptr {sv}, i32 0, i32 {i}"));
+            self.emit(format!("{fv} = load {}, ptr {fp}", field.ty.llvm_name()));
+            let fs = match &field.ty {
+                Type::Str => {
+                    let q1 = self.str_ptr("\"");
+                    let esc = self.next_reg();
+                    self.emit(format!("{esc} = call ptr @__i_json_escape(ptr {fv})"));
+                    let q2 = self.str_ptr("\"");
+                    let tmp = self.emit_str_concat(q1, esc);
+                    self.emit_str_concat(tmp, q2)
+                }
+                Type::Group(sub) => {
+                    self.ensure_group_json(sub);
+                    let r = self.next_reg();
+                    self.emit(format!("{r} = call ptr @__i_json_{sub}(%struct.{sub} {fv})"));
+                    r
+                }
+                other => self.emit_to_str(fv, other),
+            };
+            acc = self.emit_str_concat(acc, fs);
+        }
+        let close = self.str_ptr("}");
+        acc = self.emit_str_concat(acc, close);
+        self.emit_ret(format!("ret ptr {acc}"));
+
+        let mut lines = Vec::new();
+        lines.push(format!("define internal ptr @__i_json_{gname}(%struct.{gname} %v) {{"));
+        lines.push("entry:".to_string());
+        lines.extend(self.entry_allocas.drain(..));
+        lines.extend(self.body.drain(..));
+        lines.push("}".to_string());
+        self.extra_functions.push(lines.join("\n"));
+
+        self.reg_id = saved_reg;
+        self.lbl_id = saved_lbl;
+        self.entry_allocas = saved_allocas;
+        self.body = saved_body;
+        self.terminated = saved_term;
+    }
+
     fn coerce(&mut self, reg: String, from: &Type, to: &Type) -> String {
         if from == to {
             return reg;
@@ -460,8 +784,44 @@ impl Emitter {
 
     fn emit_print_value(&mut self, val: String, ty: &Type, newline: bool) {
         self.decls.declare_printf();
+        if self.uses_mock_io {
+            let s = self.emit_to_str(val, ty);
+            let md = self.next_reg();
+            let is_m = self.next_reg();
+            let mock_lbl = self.next_lbl("say.mock");
+            let real_lbl = self.next_lbl("say.real");
+            let end_lbl = self.next_lbl("say.end");
+            self.emit(format!("{md} = load i64, ptr @__i_mio_depth"));
+            self.emit(format!("{is_m} = icmp sgt i64 {md}, 0"));
+            self.emit_cond_br(&is_m, &mock_lbl, &real_lbl);
+
+            self.start_block(&mock_lbl);
+            self.emit(format!("call void @__i_mock_io_append(ptr {s})"));
+            if newline {
+                let nl = self.str_ptr("\n");
+                self.emit(format!("call void @__i_mock_io_append(ptr {nl})"));
+            }
+            self.emit_br(&end_lbl);
+
+            self.start_block(&real_lbl);
+            let fmt = self.str_ptr(if newline { "%s\n" } else { "%s" });
+            let c = self.next_reg();
+            self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt}, ptr {s})"));
+            self.emit_br(&end_lbl);
+
+            self.start_block(&end_lbl);
+            return;
+        }
         let suffix = if newline { "\n" } else { "" };
         match ty {
+            Type::Group(gname) => {
+                self.ensure_group_show(gname);
+                let s = self.next_reg();
+                self.emit(format!("{s} = call ptr @__i_show_{gname}(%struct.{gname} {val})"));
+                let fmt = self.str_ptr(&format!("%s{suffix}"));
+                let c = self.next_reg();
+                self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt}, ptr {s})"));
+            }
             Type::Bool => {
                 let t_str = self.str_ptr(&format!("true{suffix}"));
                 let f_str = self.str_ptr(&format!("false{suffix}"));
@@ -575,6 +935,12 @@ impl Emitter {
     fn emit_to_str(&mut self, val: String, ty: &Type) -> String {
         if *ty == Type::Str {
             return val;
+        }
+        if let Type::Group(gname) = ty {
+            self.ensure_group_show(gname);
+            let r = self.next_reg();
+            self.emit(format!("{r} = call ptr @__i_show_{gname}(%struct.{gname} {val})"));
+            return r;
         }
         if *ty == Type::Bool {
             let t_s = self.str_ptr("true");
@@ -906,6 +1272,21 @@ impl Emitter {
             self.emit(format!("{diff} = call i32 @strcmp(ptr {lv}, ptr {rv})"));
             self.emit(format!("{r} = icmp {pred} i32 {diff}, 0"));
             return (r, Type::Bool);
+        }
+        if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
+            if let (Type::Group(ga), Type::Group(gb)) = (lt, rt) {
+                if ga == gb {
+                    self.ensure_group_eq(ga);
+                    let eq = self.next_reg();
+                    self.emit(format!("{eq} = call i1 @__i_eq_{ga}(%struct.{ga} {lv}, %struct.{ga} {rv})"));
+                    if matches!(op, BinaryOp::Eq) {
+                        return (eq, Type::Bool);
+                    }
+                    let neq = self.next_reg();
+                    self.emit(format!("{neq} = xor i1 {eq}, true"));
+                    return (neq, Type::Bool);
+                }
+            }
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::Neq) && lt.is_pointer_like() && rt.is_pointer_like() {
             let r = self.next_reg();
@@ -1258,17 +1639,36 @@ impl Emitter {
                 self.decls.declare_fopen();
                 self.decls.declare_fputs();
                 self.decls.declare_fclose();
-                let mode_str = if matches!(builtin, BuiltinKind::WriteFile) { "w" } else { "a" };
+                let is_append = matches!(builtin, BuiltinKind::AppendFile);
+                let mode_str = if is_append { "a" } else { "w" };
                 let (path_v, _) = self.emit_expr(&args[0].value);
                 let (text_v, _) = self.emit_expr(&args[1].value);
-                let mode = self.str_ptr(mode_str);
-                let fp = self.next_reg();
-                let is_null = self.next_reg();
+                let res_slot = self.alloc_entry("i1");
+                let real_lbl = self.next_lbl("file.real");
                 let ok_lbl = self.next_lbl("file.ok");
                 let err_lbl = self.next_lbl("file.err");
                 let end_lbl = self.next_lbl("file.end");
-                let res_slot = self.alloc_entry("i1");
 
+                if self.uses_mock_files {
+                    let md = self.next_reg();
+                    let is_m = self.next_reg();
+                    let mock_lbl = self.next_lbl("file.mock");
+                    self.emit(format!("{md} = load i64, ptr @__i_mf_depth"));
+                    self.emit(format!("{is_m} = icmp sgt i64 {md}, 0"));
+                    self.emit_cond_br(&is_m, &mock_lbl, &real_lbl);
+
+                    self.start_block(&mock_lbl);
+                    let mr = self.next_reg();
+                    let app = if is_append { "true" } else { "false" };
+                    self.emit(format!("{mr} = call i1 @__i_mock_file_write(ptr {path_v}, ptr {text_v}, i1 {app})"));
+                    self.emit(format!("store i1 {mr}, ptr {res_slot}"));
+                    self.emit_br(&end_lbl);
+                    self.start_block(&real_lbl);
+                }
+
+                let mode = self.str_ptr(mode_str);
+                let fp = self.next_reg();
+                let is_null = self.next_reg();
                 self.emit(format!("{fp} = call ptr @fopen(ptr {path_v}, ptr {mode})"));
                 self.emit(format!("{is_null} = icmp eq ptr {fp}, null"));
                 self.emit_cond_br(&is_null, &err_lbl, &ok_lbl);
@@ -1300,12 +1700,37 @@ impl Emitter {
                 self.decls.declare_printf();
                 self.decls.declare_exit();
                 let (path_v, _) = self.emit_expr(&args[0].value);
+                let res_slot = self.alloc_entry("ptr");
+                let real_lbl = self.next_lbl("read.real");
+                let fail_lbl = self.next_lbl("read.fail");
+                let ok_lbl = self.next_lbl("read.ok");
+                let end_lbl = self.next_lbl("read.end");
+
+                if self.uses_mock_files {
+                    let md = self.next_reg();
+                    let is_m = self.next_reg();
+                    let mock_lbl = self.next_lbl("read.mock");
+                    let mock_ok = self.next_lbl("read.mock_ok");
+                    self.emit(format!("{md} = load i64, ptr @__i_mf_depth"));
+                    self.emit(format!("{is_m} = icmp sgt i64 {md}, 0"));
+                    self.emit_cond_br(&is_m, &mock_lbl, &real_lbl);
+
+                    self.start_block(&mock_lbl);
+                    let mp = self.next_reg();
+                    let m_null = self.next_reg();
+                    self.emit(format!("{mp} = call ptr @__i_mock_file_read(ptr {path_v})"));
+                    self.emit(format!("{m_null} = icmp eq ptr {mp}, null"));
+                    self.emit_cond_br(&m_null, &fail_lbl, &mock_ok);
+
+                    self.start_block(&mock_ok);
+                    self.emit(format!("store ptr {mp}, ptr {res_slot}"));
+                    self.emit_br(&end_lbl);
+                    self.start_block(&real_lbl);
+                }
+
                 let mode = self.str_ptr("rb");
                 let fp = self.next_reg();
                 let is_null = self.next_reg();
-                let fail_lbl = self.next_lbl("read.fail");
-                let ok_lbl = self.next_lbl("read.ok");
-
                 self.emit(format!("{fp} = call ptr @fopen(ptr {path_v}, ptr {mode})"));
                 self.emit(format!("{is_null} = icmp eq ptr {fp}, null"));
                 self.emit_cond_br(&is_null, &fail_lbl, &ok_lbl);
@@ -1336,20 +1761,43 @@ impl Emitter {
                 self.emit(format!("{nul_p} = getelementptr inbounds i8, ptr {buf}, i64 {nread}"));
                 self.emit(format!("store i8 0, ptr {nul_p}"));
                 self.emit(format!("{cl} = call i32 @fclose(ptr {fp})"));
-                (buf, Type::Str)
+                self.emit(format!("store ptr {buf}, ptr {res_slot}"));
+                self.emit_br(&end_lbl);
+
+                self.start_block(&end_lbl);
+                let out = self.next_reg();
+                self.emit(format!("{out} = load ptr, ptr {res_slot}"));
+                (out, Type::Str)
             }
             BuiltinKind::FileExists => {
                 self.decls.declare_fopen();
                 self.decls.declare_fclose();
                 let (path_v, _) = self.emit_expr(&args[0].value);
-                let mode = self.str_ptr("rb");
-                let fp = self.next_reg();
-                let is_null = self.next_reg();
+                let res_slot = self.alloc_entry("i1");
+                let real_lbl = self.next_lbl("exists.real");
                 let ok_lbl = self.next_lbl("exists.yes");
                 let no_lbl = self.next_lbl("exists.no");
                 let end_lbl = self.next_lbl("exists.end");
-                let res_slot = self.alloc_entry("i1");
 
+                if self.uses_mock_files {
+                    let md = self.next_reg();
+                    let is_m = self.next_reg();
+                    let mock_lbl = self.next_lbl("exists.mock");
+                    self.emit(format!("{md} = load i64, ptr @__i_mf_depth"));
+                    self.emit(format!("{is_m} = icmp sgt i64 {md}, 0"));
+                    self.emit_cond_br(&is_m, &mock_lbl, &real_lbl);
+
+                    self.start_block(&mock_lbl);
+                    let mr = self.next_reg();
+                    self.emit(format!("{mr} = call i1 @__i_mock_file_exists(ptr {path_v})"));
+                    self.emit(format!("store i1 {mr}, ptr {res_slot}"));
+                    self.emit_br(&end_lbl);
+                    self.start_block(&real_lbl);
+                }
+
+                let mode = self.str_ptr("rb");
+                let fp = self.next_reg();
+                let is_null = self.next_reg();
                 self.emit(format!("{fp} = call ptr @fopen(ptr {path_v}, ptr {mode})"));
                 self.emit(format!("{is_null} = icmp eq ptr {fp}, null"));
                 self.emit_cond_br(&is_null, &no_lbl, &ok_lbl);
@@ -1452,6 +1900,97 @@ impl Emitter {
                 self.emit(format!("{secs} = call i64 @time(ptr null)"));
                 self.emit(format!("{ms} = mul i64 {secs}, 1000"));
                 (ms, Type::Int64)
+            }
+            BuiltinKind::MockOutput => {
+                self.uses_mock_io = true;
+                self.uses_strdup = true;
+                let r = self.next_reg();
+                self.emit(format!("{r} = call ptr @__i_mock_io_get()"));
+                (r, Type::Str)
+            }
+            BuiltinKind::ToJson => {
+                let (v, t) = self.emit_expr(&args[0].value);
+                match t {
+                    Type::Group(ref gname) => {
+                        self.ensure_group_json(gname);
+                        let r = self.next_reg();
+                        self.emit(format!("{r} = call ptr @__i_json_{gname}(%struct.{gname} {v})"));
+                        (r, Type::Str)
+                    }
+                    Type::Str => {
+                        self.uses_json_escape = true;
+                        let q1 = self.str_ptr("\"");
+                        let esc = self.next_reg();
+                        self.emit(format!("{esc} = call ptr @__i_json_escape(ptr {v})"));
+                        let q2 = self.str_ptr("\"");
+                        let tmp = self.emit_str_concat(q1, esc);
+                        (self.emit_str_concat(tmp, q2), Type::Str)
+                    }
+                    _ => (self.emit_to_str(v, &t), Type::Str),
+                }
+            }
+            BuiltinKind::Contains => {
+                self.uses_contains = true;
+                let (s, _) = self.emit_expr(&args[0].value);
+                let (sub, _) = self.emit_expr(&args[1].value);
+                let r = self.next_reg();
+                self.emit(format!("{r} = call i1 @__i_str_contains(ptr {s}, ptr {sub})"));
+                (r, Type::Bool)
+            }
+            BuiltinKind::StartsWith => {
+                self.uses_starts_with = true;
+                let (s, _) = self.emit_expr(&args[0].value);
+                let (pre, _) = self.emit_expr(&args[1].value);
+                let r = self.next_reg();
+                self.emit(format!("{r} = call i1 @__i_str_starts_with(ptr {s}, ptr {pre})"));
+                (r, Type::Bool)
+            }
+            BuiltinKind::EndsWith => {
+                self.uses_ends_with = true;
+                let (s, _) = self.emit_expr(&args[0].value);
+                let (suf, _) = self.emit_expr(&args[1].value);
+                let r = self.next_reg();
+                self.emit(format!("{r} = call i1 @__i_str_ends_with(ptr {s}, ptr {suf})"));
+                (r, Type::Bool)
+            }
+            BuiltinKind::Trim => {
+                self.uses_trim = true;
+                let (s, _) = self.emit_expr(&args[0].value);
+                let r = self.next_reg();
+                self.emit(format!("{r} = call ptr @__i_str_trim(ptr {s})"));
+                (r, Type::Str)
+            }
+            BuiltinKind::Replace => {
+                self.uses_replace = true;
+                self.uses_strdup = true;
+                let (s, _) = self.emit_expr(&args[0].value);
+                let (old, _) = self.emit_expr(&args[1].value);
+                let (new, _) = self.emit_expr(&args[2].value);
+                let r = self.next_reg();
+                self.emit(format!("{r} = call ptr @__i_str_replace(ptr {s}, ptr {old}, ptr {new})"));
+                (r, Type::Str)
+            }
+            BuiltinKind::Split => {
+                self.uses_split = true;
+                self.uses_strdup = true;
+                self.uses_list = true;
+                let (s, _) = self.emit_expr(&args[0].value);
+                let (d, _) = self.emit_expr(&args[1].value);
+                let r = self.next_reg();
+                self.emit(format!("{r} = call %struct.IList @__i_str_split(ptr {s}, ptr {d})"));
+                (r, Type::List(Box::new(Type::Str)))
+            }
+            BuiltinKind::MatchPattern => {
+                self.uses_match_pattern = true;
+                let (t, _) = self.emit_expr(&args[0].value);
+                let (p, _) = self.emit_expr(&args[1].value);
+                let r = self.next_reg();
+                self.emit(format!("{r} = call i1 @__i_match_pattern(ptr {t}, ptr {p})"));
+                (r, Type::Bool)
+            }
+            BuiltinKind::JsonGet => {
+                let (r, ty, _) = self.emit_call_raw("json_get", args);
+                (r, ty)
             }
         }
     }
@@ -1565,6 +2104,7 @@ impl Emitter {
                 let (mv, mt) = self.emit_expr(msg_expr);
                 let msg_ptr = self.coerce(mv, &mt, &Type::Str);
                 self.free_mem_from_depth(0);
+                self.exit_mocks_from_depth(0);
                 if self.in_can_fail {
                     let cur_ret = self.current_ret.clone();
                     let packed = self.emit_pack_err(&cur_ret, &msg_ptr);
@@ -1588,6 +2128,7 @@ impl Emitter {
 
                 self.start_block(&fail_lbl);
                 self.free_mem_from_depth(0);
+                self.exit_mocks_from_depth(0);
                 let line = stmt.span.line;
                 if self.test_ctx != TestContext::None {
                     self.decls.declare_printf();
@@ -1639,17 +2180,20 @@ impl Emitter {
                     }
                 };
                 self.free_mem_from_depth(0);
+                self.exit_mocks_from_depth(0);
                 self.emit_ret(ret_line);
             }
             StmtKind::Break => {
                 if let Some(target) = self.loop_stack.last().cloned() {
                     self.free_mem_from_depth(target.depth);
+                    self.exit_mocks_from_depth(target.depth);
                     self.emit_br(&target.end_lbl);
                 }
             }
             StmtKind::Continue => {
                 if let Some(target) = self.loop_stack.last().cloned() {
                     self.free_mem_from_depth(target.depth);
+                    self.exit_mocks_from_depth(target.depth);
                     self.emit_br(&target.cond_lbl);
                 }
             }
@@ -1922,8 +2466,198 @@ impl Emitter {
                     self.emit(format!("call void @free(ptr {raw_ptr})"));
                 }
             }
+            StmtKind::WithMock { kind, body } => {
+                match kind {
+                    MockKind::Files => {
+                        self.uses_mock_files = true;
+                        self.emit("call void @__i_mock_files_enter()");
+                    }
+                    MockKind::Io => {
+                        self.uses_mock_io = true;
+                        self.emit("call void @__i_mock_io_enter()");
+                    }
+                }
+                let cur_loop_depth = self.loop_stack.len();
+                self.mock_stack.push(MockGuard {
+                    kind: *kind,
+                    loop_depth: cur_loop_depth,
+                });
+                self.push_scope();
+                for s in body {
+                    self.emit_stmt(s);
+                }
+                self.pop_scope();
+                self.mock_stack.pop();
+                if !self.terminated {
+                    match kind {
+                        MockKind::Files => self.emit("call void @__i_mock_files_exit()"),
+                        MockKind::Io => self.emit("call void @__i_mock_io_exit()"),
+                    }
+                }
+            }
+            StmtKind::Parallel { tasks } => {
+                self.emit_parallel(tasks);
+            }
             StmtKind::Expr(e) => {
                 self.emit_expr(e);
+            }
+        }
+    }
+
+    fn emit_parallel(&mut self, tasks: &[TaskStmt]) {
+        if tasks.is_empty() {
+            return;
+        }
+        self.uses_parallel = true;
+        if self.target_windows {
+            self.decls.declare_create_thread();
+            self.decls.declare_wait_for_single_object();
+            self.decls.declare_close_handle();
+        } else {
+            self.decls.declare_pthread_create();
+            self.decls.declare_pthread_join();
+        }
+
+        // Spawn all tasks first.
+        struct PendingTask {
+            name: String,
+            handle: String,
+            ctx_slot: String,
+            ctx_ty: String,
+            res_field_idx: usize,
+            ret_ty: Type,
+        }
+        let mut pending: Vec<PendingTask> = Vec::with_capacity(tasks.len());
+
+        for task in tasks {
+            let ExprKind::Call { callee, args } = &task.call.kind else {
+                continue;
+            };
+            let (param_tys, ret_ty, _) = self
+                .fn_sigs
+                .get(callee)
+                .cloned()
+                .unwrap_or((Vec::new(), Type::Void, false));
+            let tid = self.task_count;
+            self.task_count += 1;
+            let ctx_ty = format!("%struct.__i_task_ctx_{tid}");
+            let thunk_name = format!("@__i_thunk_{tid}");
+
+            let mut field_types: Vec<String> = Vec::new();
+            let mut eval_args: Vec<(String, Type)> = Vec::with_capacity(args.len());
+            for (i, arg) in args.iter().enumerate() {
+                let (v, vt) = self.emit_expr(&arg.value);
+                let target = param_tys.get(i).cloned().unwrap_or_else(|| vt.clone());
+                let cv = self.coerce(v, &vt, &target);
+                field_types.push(target.llvm_name());
+                eval_args.push((cv, target));
+            }
+            let res_field_idx = field_types.len();
+            if ret_ty == Type::Void {
+                field_types.push("i8".to_string());
+            } else {
+                field_types.push(ret_ty.llvm_name());
+            }
+            self.extra_types
+                .push(format!("{ctx_ty} = type {{ {} }}", field_types.join(", ")));
+
+            // Build thunk function.
+            let mut tlines = Vec::new();
+            let thunk_ret = if self.target_windows { "i32" } else { "ptr" };
+            let thunk_ret_val = if self.target_windows { "i32 0" } else { "ptr null" };
+            tlines.push(format!("define internal {thunk_ret} {thunk_name}(ptr %raw) {{"));
+            tlines.push("entry:".to_string());
+            let mut call_args = Vec::with_capacity(eval_args.len());
+            for (i, (_, ty)) in eval_args.iter().enumerate() {
+                let tname = ty.llvm_name();
+                tlines.push(format!(
+                    "  %ap_{i} = getelementptr inbounds {ctx_ty}, ptr %raw, i32 0, i32 {i}"
+                ));
+                tlines.push(format!("  %av_{i} = load {tname}, ptr %ap_{i}"));
+                call_args.push(format!("{tname} %av_{i}"));
+            }
+            if ret_ty == Type::Void {
+                tlines.push(format!("  call void @{callee}({})", call_args.join(", ")));
+            } else {
+                let rname = ret_ty.llvm_name();
+                tlines.push(format!("  %res = call {rname} @{callee}({})", call_args.join(", ")));
+                tlines.push(format!(
+                    "  %rp = getelementptr inbounds {ctx_ty}, ptr %raw, i32 0, i32 {res_field_idx}"
+                ));
+                tlines.push(format!("  store {rname} %res, ptr %rp"));
+            }
+            tlines.push(format!("  ret {thunk_ret_val}"));
+            tlines.push("}".to_string());
+            self.extra_functions.push(tlines.join("\n"));
+
+            // Allocate ctx in entry block and populate args.
+            let ctx_slot = self.alloc_entry(&ctx_ty);
+            self.emit(format!("store {ctx_ty} zeroinitializer, ptr {ctx_slot}"));
+            for (i, (cv, ty)) in eval_args.iter().enumerate() {
+                let ap = self.next_reg();
+                self.emit(format!(
+                    "{ap} = getelementptr inbounds {ctx_ty}, ptr {ctx_slot}, i32 0, i32 {i}"
+                ));
+                self.emit(format!("store {} {cv}, ptr {ap}", ty.llvm_name()));
+            }
+
+            let handle = if self.target_windows {
+                let h = self.next_reg();
+                self.emit(format!(
+                    "{h} = call ptr @CreateThread(ptr null, i64 0, ptr {thunk_name}, ptr {ctx_slot}, i32 0, ptr null)"
+                ));
+                h
+            } else {
+                let th_slot = self.alloc_entry("i64");
+                let rc = self.next_reg();
+                self.emit(format!(
+                    "{rc} = call i32 @pthread_create(ptr {th_slot}, ptr null, ptr {thunk_name}, ptr {ctx_slot})"
+                ));
+                th_slot
+            };
+
+            pending.push(PendingTask {
+                name: task.name.clone(),
+                handle,
+                ctx_slot,
+                ctx_ty,
+                res_field_idx,
+                ret_ty,
+            });
+        }
+
+        // Join all spawned threads before reading any results.
+        for p in &pending {
+            if self.target_windows {
+                let w = self.next_reg();
+                let c = self.next_reg();
+                self.emit(format!("{w} = call i32 @WaitForSingleObject(ptr {}, i32 -1)", p.handle));
+                self.emit(format!("{c} = call i32 @CloseHandle(ptr {})", p.handle));
+            } else {
+                let th_val = self.next_reg();
+                let j = self.next_reg();
+                self.emit(format!("{th_val} = load i64, ptr {}", p.handle));
+                self.emit(format!("{j} = call i32 @pthread_join(i64 {th_val}, ptr null)"));
+            }
+        }
+
+        // Expose task results in the enclosing scope.
+        for p in pending {
+            if p.ret_ty == Type::Void {
+                continue;
+            }
+            let rp = self.next_reg();
+            let rv = self.next_reg();
+            let rname = p.ret_ty.llvm_name();
+            self.emit(format!(
+                "{rp} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                p.ctx_ty, p.ctx_slot, p.res_field_idx
+            ));
+            self.emit(format!("{rv} = load {rname}, ptr {rp}"));
+            let slot = self.alloc_entry(&rname);
+            self.emit(format!("store {rname} {rv}, ptr {slot}"));
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(p.name, Slot { ptr: slot, ty: p.ret_ty });
             }
         }
     }
@@ -2315,17 +3049,24 @@ entry:
 }
 
 pub fn emit_llvm_ir(program: &Program) -> String {
-    emit_llvm_ir_with_mode(program, CompileMode::Normal)
+    emit_llvm_ir_for_target(program, CompileMode::Normal, cfg!(windows))
 }
 
 pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
-    let mut em = Emitter::new();
+    emit_llvm_ir_for_target(program, mode, cfg!(windows))
+}
+
+pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_windows: bool) -> String {
+    let mut em = Emitter::new(target_windows);
+    em.uses_mock_files = stmts_have_mock(&program.statements, MockKind::Files);
+    em.uses_mock_io = stmts_have_mock(&program.statements, MockKind::Io);
 
     // Pass 1: register groups, functions, externals, and top-level const globals.
     for stmt in &program.statements {
         match &stmt.kind {
-            StmtKind::Group { name, fields } => {
+            StmtKind::Group { name, derives, fields } => {
                 em.groups.insert(name.clone(), fields.clone());
+                em.group_derives.insert(name.clone(), derives.clone());
             }
             StmtKind::Fn { name, params, return_type, can_fail, .. } => {
                 em.fn_sigs.insert(
@@ -2369,6 +3110,7 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
             em.test_ctx = TestContext::None;
             em.scopes = vec![HashMap::new()];
             em.mem_stack.clear();
+            em.mock_stack.clear();
             em.loop_stack.clear();
             em.entry_allocas.clear();
             em.body.clear();
@@ -2390,6 +3132,7 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
             }
             if !em.terminated {
                 em.free_mem_from_depth(0);
+                em.exit_mocks_from_depth(0);
                 let fallback = if *can_fail {
                     let packed = em.emit_pack_ok(return_type, None);
                     format!("ret {} {packed}", Emitter::fallible_ret_llvm(return_type))
@@ -2433,6 +3176,7 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
                     em.test_ctx = TestContext::Test;
                     em.scopes = vec![HashMap::new()];
                     em.mem_stack.clear();
+                    em.mock_stack.clear();
                     em.loop_stack.clear();
                     em.entry_allocas.clear();
                     em.body.clear();
@@ -2441,6 +3185,7 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
                     }
                     if !em.terminated {
                         em.free_mem_from_depth(0);
+                        em.exit_mocks_from_depth(0);
                         em.emit_ret("ret i1 true".to_string());
                     }
                     em.finish_function(format!("define i1 @{fn_name}()"));
@@ -2466,6 +3211,7 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
                     em.test_ctx = TestContext::FuzzBody;
                     em.scopes = vec![HashMap::new()];
                     em.mem_stack.clear();
+                    em.mock_stack.clear();
                     em.loop_stack.clear();
                     em.entry_allocas.clear();
                     em.body.clear();
@@ -2487,6 +3233,7 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
                     }
                     if !em.terminated {
                         em.free_mem_from_depth(0);
+                        em.exit_mocks_from_depth(0);
                         em.emit_ret("ret i1 true".to_string());
                     }
                     em.finish_function(format!("define i1 @{fn_name}({sig})"));
@@ -2519,6 +3266,7 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
                 em.test_ctx = TestContext::None;
                 em.scopes = vec![HashMap::new()];
                 em.mem_stack.clear();
+                em.mock_stack.clear();
                 em.loop_stack.clear();
                 em.entry_allocas.clear();
                 em.body.clear();
@@ -2539,6 +3287,7 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
                 }
                 if !em.terminated {
                     em.free_mem_from_depth(0);
+                    em.exit_mocks_from_depth(0);
                     em.emit_ret("ret i32 0".to_string());
                 }
                 em.finish_function("define i32 @main(i32 %argc, ptr %argv)".to_string());
@@ -2546,16 +3295,79 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
         }
     }
 
+    // Ensure all C declarations required by emitted runtime_ir blocks are present.
+    let need_strdup = em.uses_strdup
+        || em.uses_mock_files
+        || em.uses_mock_io
+        || em.uses_replace
+        || em.uses_split;
+    if em.uses_mock_files {
+        em.decls.declare_strcmp();
+        em.decls.declare_strlen();
+        em.decls.declare_malloc();
+        em.decls.declare_realloc();
+        em.decls.declare_memcpy();
+        em.decls.declare_free();
+    }
+    if em.uses_mock_io {
+        em.decls.declare_strlen();
+        em.decls.declare_realloc();
+        em.decls.declare_memcpy();
+    }
+    if em.uses_contains {
+        em.decls.declare_strlen();
+        em.decls.declare_strstr();
+    }
+    if em.uses_starts_with || em.uses_ends_with {
+        em.decls.declare_strlen();
+        em.decls.declare_strncmp();
+    }
+    if em.uses_trim {
+        em.decls.declare_strlen();
+        em.decls.declare_malloc();
+        em.decls.declare_memcpy();
+    }
+    if em.uses_replace {
+        em.decls.declare_strlen();
+        em.decls.declare_strstr();
+        em.decls.declare_malloc();
+        em.decls.declare_memcpy();
+    }
+    if em.uses_split {
+        em.decls.declare_strlen();
+        em.decls.declare_strstr();
+        em.decls.declare_malloc();
+        em.decls.declare_realloc();
+        em.decls.declare_memcpy();
+    }
+    if em.uses_match_pattern || em.uses_json_escape {
+        em.decls.declare_strlen();
+    }
+    if em.uses_json_escape {
+        em.decls.declare_malloc();
+    }
+    if em.uses_json_get {
+        em.decls.declare_strlen();
+        em.decls.declare_strncmp();
+        em.decls.declare_malloc();
+        em.decls.declare_memcpy();
+    }
+    if need_strdup {
+        em.decls.declare_strlen();
+        em.decls.declare_malloc();
+        em.decls.declare_memcpy();
+    }
+
     // Assemble full module text.
     let mut out = String::new();
     let _ = writeln!(out, "; ModuleID = \"i_lang_module\"");
-    let _ = writeln!(out, "; Generated by I Programming Language v2.0.0 (opaque pointers)");
+    let _ = writeln!(out, "; Generated by I Programming Language v4.0.0 (opaque pointers)");
     if mode == CompileMode::Wasm {
         let _ = writeln!(out, "target triple = \"wasm32-unknown-unknown\"");
     }
     let _ = writeln!(out);
 
-    if em.uses_list {
+    if em.uses_list || em.uses_split {
         let _ = writeln!(out, "%struct.IList = type {{ ptr, i64, i64 }}");
     }
     let mut group_names: Vec<String> = em.groups.keys().cloned().collect();
@@ -2570,7 +3382,10 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
             let _ = writeln!(out, "%struct.{gname} = type {{ {ftypes} }}");
         }
     }
-    if em.uses_list || !em.groups.is_empty() {
+    for t in &em.extra_types {
+        let _ = writeln!(out, "{t}");
+    }
+    if em.uses_list || em.uses_split || !em.groups.is_empty() || !em.extra_types.is_empty() {
         let _ = writeln!(out);
     }
 
@@ -2581,6 +3396,61 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
         let _ = writeln!(out, "{g}");
     }
     if !em.globals.is_empty() {
+        let _ = writeln!(out);
+    }
+
+    // Emit self-contained v4.0.0 runtime IR blocks on demand.
+    if need_strdup {
+        out.push_str(runtime_ir::STRDUP_IR);
+        let _ = writeln!(out);
+    }
+    if em.uses_mock_files {
+        out.push_str(runtime_ir::MOCK_FILES_IR);
+        let _ = writeln!(out);
+    }
+    if em.uses_mock_io {
+        out.push_str(runtime_ir::MOCK_IO_IR);
+        let _ = writeln!(out);
+    }
+    if em.uses_contains {
+        out.push_str(runtime_ir::STR_CONTAINS_IR);
+        let _ = writeln!(out);
+    }
+    if em.uses_starts_with {
+        out.push_str(runtime_ir::STR_STARTS_WITH_IR);
+        let _ = writeln!(out);
+    }
+    if em.uses_ends_with {
+        out.push_str(runtime_ir::STR_ENDS_WITH_IR);
+        let _ = writeln!(out);
+    }
+    if em.uses_trim {
+        out.push_str(runtime_ir::STR_TRIM_IR);
+        let _ = writeln!(out);
+    }
+    if em.uses_replace {
+        out.push_str(runtime_ir::STR_REPLACE_IR);
+        let _ = writeln!(out);
+    }
+    if em.uses_split {
+        out.push_str(runtime_ir::STR_SPLIT_IR);
+        let _ = writeln!(out);
+    }
+    if em.uses_match_pattern {
+        out.push_str(runtime_ir::MATCH_PATTERN_IR);
+        let _ = writeln!(out);
+    }
+    if em.uses_json_escape {
+        out.push_str(runtime_ir::JSON_ESCAPE_IR);
+        let _ = writeln!(out);
+    }
+    if em.uses_json_get {
+        out.push_str(runtime_ir::JSON_GET_IR);
+        let _ = writeln!(out);
+    }
+
+    for f in &em.extra_functions {
+        let _ = writeln!(out, "{f}");
         let _ = writeln!(out);
     }
 
