@@ -1,11 +1,19 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, Expr, ExprKind, GroupField, InterpPart, Program, RepeatKind,
-    Stmt, StmtKind, Type, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, Expr, ExprKind, FuzzParam, GroupField, InterpPart, Program,
+    RepeatKind, Stmt, StmtKind, Type, UnaryOp,
 };
 use crate::stdlib::{lookup_builtin, printf_spec, BuiltinKind, RuntimeDecls};
 use crate::typecheck::promote_numeric;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileMode {
+    Normal,
+    Test,
+    Fuzz { runs: u64 },
+    Wasm,
+}
 
 #[derive(Clone)]
 struct Slot {
@@ -26,6 +34,13 @@ struct LoopTarget {
     depth: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestContext {
+    None,
+    Test,
+    FuzzBody,
+}
+
 struct Emitter {
     reg_id: usize,
     lbl_id: usize,
@@ -40,9 +55,11 @@ struct Emitter {
     mem_stack: Vec<MemGuard>,
     loop_stack: Vec<LoopTarget>,
     groups: HashMap<String, Vec<GroupField>>,
-    fn_sigs: HashMap<String, (Vec<Type>, Type)>,
+    fn_sigs: HashMap<String, (Vec<Type>, Type, bool)>,
     current_ret: Type,
     in_main: bool,
+    in_can_fail: bool,
+    test_ctx: TestContext,
     decls: RuntimeDecls,
     uses_list: bool,
     str_cache: HashMap<String, (String, usize)>,
@@ -67,9 +84,196 @@ impl Emitter {
             fn_sigs: HashMap::new(),
             current_ret: Type::Int32,
             in_main: true,
+            in_can_fail: false,
+            test_ctx: TestContext::None,
             decls: RuntimeDecls::new(),
             uses_list: false,
             str_cache: HashMap::new(),
+        }
+    }
+
+    fn fallible_ret_llvm(ret: &Type) -> String {
+        if *ret == Type::Void {
+            "{ i1, ptr }".to_string()
+        } else {
+            format!("{{ i1, {}, ptr }}", ret.llvm_name())
+        }
+    }
+
+    fn is_fallible_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call { callee, .. } => self
+                .fn_sigs
+                .get(callee)
+                .map(|(_, _, can_fail)| *can_fail)
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn emit_pack_ok(&mut self, ret: &Type, val: Option<(&str, &Type)>) -> String {
+        let sty = Self::fallible_ret_llvm(ret);
+        let r0 = self.next_reg();
+        self.emit(format!("{r0} = insertvalue {sty} undef, i1 true, 0"));
+        if *ret == Type::Void {
+            let r1 = self.next_reg();
+            self.emit(format!("{r1} = insertvalue {sty} {r0}, ptr null, 1"));
+            r1
+        } else {
+            let v_llvm = match val {
+                Some((vr, vt)) => self.coerce(vr.to_string(), vt, ret),
+                None => Self::zero_value(ret).to_string(),
+            };
+            let r1 = self.next_reg();
+            let r2 = self.next_reg();
+            self.emit(format!(
+                "{r1} = insertvalue {sty} {r0}, {} {v_llvm}, 1",
+                ret.llvm_name()
+            ));
+            self.emit(format!("{r2} = insertvalue {sty} {r1}, ptr null, 2"));
+            r2
+        }
+    }
+
+    fn emit_pack_err(&mut self, ret: &Type, err_ptr: &str) -> String {
+        let sty = Self::fallible_ret_llvm(ret);
+        let r0 = self.next_reg();
+        self.emit(format!("{r0} = insertvalue {sty} undef, i1 false, 0"));
+        if *ret == Type::Void {
+            let r1 = self.next_reg();
+            self.emit(format!("{r1} = insertvalue {sty} {r0}, ptr {err_ptr}, 1"));
+            r1
+        } else {
+            let zero = Self::zero_value(ret);
+            let r1 = self.next_reg();
+            let r2 = self.next_reg();
+            self.emit(format!(
+                "{r1} = insertvalue {sty} {r0}, {} {zero}, 1",
+                ret.llvm_name()
+            ));
+            self.emit(format!("{r2} = insertvalue {sty} {r1}, ptr {err_ptr}, 2"));
+            r2
+        }
+    }
+
+    fn emit_call_raw(&mut self, callee: &str, args: &[crate::ast::NamedArg]) -> (String, Type, bool) {
+        let (params, ret, can_fail) = self
+            .fn_sigs
+            .get(callee)
+            .cloned()
+            .unwrap_or((Vec::new(), Type::Void, false));
+        let mut rendered = Vec::new();
+        for (i, arg) in args.iter().enumerate() {
+            let (v, vt) = self.emit_expr(&arg.value);
+            let target = params.get(i).cloned().unwrap_or_else(|| vt.clone());
+            let cv = self.coerce(v, &vt, &target);
+            rendered.push(format!("{} {cv}", target.llvm_name()));
+        }
+        if can_fail {
+            let sty = Self::fallible_ret_llvm(&ret);
+            let r = self.next_reg();
+            self.emit(format!("{r} = call {sty} @{callee}({})", rendered.join(", ")));
+            (r, ret, true)
+        } else if ret == Type::Void {
+            self.emit(format!("call void @{callee}({})", rendered.join(", ")));
+            (String::new(), Type::Void, false)
+        } else {
+            let r = self.next_reg();
+            self.emit(format!(
+                "{r} = call {} @{callee}({})",
+                ret.llvm_name(),
+                rendered.join(", ")
+            ));
+            (r, ret, false)
+        }
+    }
+
+    fn emit_fallible_or(&mut self, callee: &str, args: &[crate::ast::NamedArg], fallback: &Expr) -> (String, Type) {
+        let (packed, ret, can_fail) = self.emit_call_raw(callee, args);
+        if !can_fail {
+            return (packed, ret);
+        }
+        let sty = Self::fallible_ret_llvm(&ret);
+        let ok = self.next_reg();
+        self.emit(format!("{ok} = extractvalue {sty} {packed}, 0"));
+        let ok_lbl = self.next_lbl("try_or.ok");
+        let fb_lbl = self.next_lbl("try_or.fb");
+        let end_lbl = self.next_lbl("try_or.end");
+
+        if ret == Type::Void {
+            self.emit_cond_br(&ok, &ok_lbl, &fb_lbl);
+            self.start_block(&ok_lbl);
+            self.emit_br(&end_lbl);
+            self.start_block(&fb_lbl);
+            self.emit_expr(fallback);
+            self.emit_br(&end_lbl);
+            self.start_block(&end_lbl);
+            (String::new(), Type::Void)
+        } else {
+            let res_slot = self.alloc_entry(&ret.llvm_name());
+            self.emit_cond_br(&ok, &ok_lbl, &fb_lbl);
+            self.start_block(&ok_lbl);
+            let val = self.next_reg();
+            self.emit(format!("{val} = extractvalue {sty} {packed}, 1"));
+            self.emit(format!("store {} {val}, ptr {res_slot}", ret.llvm_name()));
+            self.emit_br(&end_lbl);
+            self.start_block(&fb_lbl);
+            let (fv, ft) = self.emit_expr(fallback);
+            let fcv = self.coerce(fv, &ft, &ret);
+            self.emit(format!("store {} {fcv}, ptr {res_slot}", ret.llvm_name()));
+            self.emit_br(&end_lbl);
+            self.start_block(&end_lbl);
+            let out = self.next_reg();
+            self.emit(format!("{out} = load {}, ptr {res_slot}", ret.llvm_name()));
+            (out, ret)
+        }
+    }
+
+    fn emit_fallible_try(&mut self, callee: &str, args: &[crate::ast::NamedArg], line: usize) -> (String, Type) {
+        let (packed, ret, can_fail) = self.emit_call_raw(callee, args);
+        if !can_fail {
+            return (packed, ret);
+        }
+        let sty = Self::fallible_ret_llvm(&ret);
+        let ok = self.next_reg();
+        self.emit(format!("{ok} = extractvalue {sty} {packed}, 0"));
+        let ok_lbl = self.next_lbl("try.ok");
+        let err_lbl = self.next_lbl("try.err");
+        self.emit_cond_br(&ok, &ok_lbl, &err_lbl);
+
+        self.start_block(&err_lbl);
+        let err_idx = if ret == Type::Void { 1 } else { 2 };
+        let err_msg = self.next_reg();
+        self.emit(format!("{err_msg} = extractvalue {sty} {packed}, {err_idx}"));
+        self.free_mem_from_depth(0);
+        if self.in_can_fail {
+            let cur_ret = self.current_ret.clone();
+            let repacked = self.emit_pack_err(&cur_ret, &err_msg);
+            self.emit_ret(format!("ret {} {repacked}", Self::fallible_ret_llvm(&cur_ret)));
+        } else if self.test_ctx != TestContext::None {
+            self.decls.declare_printf();
+            let fmt = self.str_ptr(&format!("    unexpected error at line {line}: %s\n"));
+            let c = self.next_reg();
+            self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt}, ptr {err_msg})"));
+            self.emit_ret("ret i1 false".to_string());
+        } else {
+            self.decls.declare_printf();
+            self.decls.declare_exit();
+            let fmt = self.str_ptr("runtime error: %s\n");
+            let c = self.next_reg();
+            self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt}, ptr {err_msg})"));
+            self.emit("call void @exit(i32 1)");
+            self.emit("unreachable");
+            self.terminated = true;
+        }
+
+        self.start_block(&ok_lbl);
+        if ret == Type::Void {
+            (String::new(), Type::Void)
+        } else {
+            let val = self.next_reg();
+            self.emit(format!("{val} = extractvalue {sty} {packed}, 1"));
+            (val, ret)
         }
     }
 
@@ -775,7 +979,7 @@ impl Emitter {
             ExprKind::Str(s) => (self.str_ptr(s), Type::Str),
             ExprKind::Interp(parts) => (self.emit_interp_to_str(parts), Type::Str),
             ExprKind::Sizeof(ty) => (ty.byte_size(&self.groups).to_string(), Type::Int64),
-            ExprKind::Ident(name) => {
+            ExprKind::Ident(name) | ExprKind::Move(name) => {
                 if let Some(slot) = self.lookup(name) {
                     let r = self.next_reg();
                     self.emit(format!("{r} = load {}, ptr {}", slot.ty.llvm_name(), slot.ptr));
@@ -847,6 +1051,11 @@ impl Emitter {
                 (out, Type::Bool)
             }
             ExprKind::Binary { op: BinaryOp::Or, left, right } => {
+                if self.is_fallible_expr(left) {
+                    if let ExprKind::Call { callee, args } = &left.kind {
+                        return self.emit_fallible_or(callee, args, right);
+                    }
+                }
                 let res_slot = self.alloc_entry("i1");
                 let (lv, _) = self.emit_expr(left);
                 let short_lbl = self.next_lbl("or.short");
@@ -997,6 +1206,13 @@ impl Emitter {
                 }
                 (String::new(), Type::Void)
             }
+            ExprKind::Try(inner) => {
+                if let ExprKind::Call { callee, args } = &inner.kind {
+                    self.emit_fallible_try(callee, args, inner.span.line)
+                } else {
+                    self.emit_expr(inner)
+                }
+            }
             ExprKind::Call { callee, args } => {
                 // Group constructor
                 if let Some(fields) = self.groups.get(callee).cloned() {
@@ -1030,30 +1246,8 @@ impl Emitter {
                 }
 
                 // User or external C function call
-                let (params, ret) = self
-                    .fn_sigs
-                    .get(callee)
-                    .cloned()
-                    .unwrap_or((Vec::new(), Type::Void));
-                let mut rendered = Vec::new();
-                for (i, arg) in args.iter().enumerate() {
-                    let (v, vt) = self.emit_expr(&arg.value);
-                    let target = params.get(i).cloned().unwrap_or_else(|| vt.clone());
-                    let cv = self.coerce(v, &vt, &target);
-                    rendered.push(format!("{} {cv}", target.llvm_name()));
-                }
-                if ret == Type::Void {
-                    self.emit(format!("call void @{callee}({})", rendered.join(", ")));
-                    (String::new(), Type::Void)
-                } else {
-                    let r = self.next_reg();
-                    self.emit(format!(
-                        "{r} = call {} @{callee}({})",
-                        ret.llvm_name(),
-                        rendered.join(", ")
-                    ));
-                    (r, ret)
-                }
+                let (val, ret, _can_fail) = self.emit_call_raw(callee, args);
+                (val, ret)
             }
         }
     }
@@ -1267,7 +1461,13 @@ impl Emitter {
             return;
         }
         match &stmt.kind {
-            StmtKind::Use(_) | StmtKind::Link(_) | StmtKind::External { .. } | StmtKind::Group { .. } | StmtKind::Fn { .. } => {}
+            StmtKind::Use(_)
+            | StmtKind::Link(_)
+            | StmtKind::External { .. }
+            | StmtKind::Group { .. }
+            | StmtKind::Fn { .. }
+            | StmtKind::Test { .. }
+            | StmtKind::Fuzz { .. } => {}
             StmtKind::Let { name, is_const, annotation, value } => {
                 let (v, vt) = self.emit_expr(value);
                 let ty = annotation.clone().unwrap_or_else(|| vt.clone());
@@ -1361,19 +1561,80 @@ impl Emitter {
                 }
             }
             StmtKind::Say(expr) => self.emit_say(expr),
+            StmtKind::Fail(msg_expr) => {
+                let (mv, mt) = self.emit_expr(msg_expr);
+                let msg_ptr = self.coerce(mv, &mt, &Type::Str);
+                self.free_mem_from_depth(0);
+                if self.in_can_fail {
+                    let cur_ret = self.current_ret.clone();
+                    let packed = self.emit_pack_err(&cur_ret, &msg_ptr);
+                    self.emit_ret(format!("ret {} {packed}", Self::fallible_ret_llvm(&cur_ret)));
+                } else {
+                    self.decls.declare_printf();
+                    self.decls.declare_exit();
+                    let fmt = self.str_ptr("runtime error: %s\n");
+                    let c = self.next_reg();
+                    self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt}, ptr {msg_ptr})"));
+                    self.emit("call void @exit(i32 1)");
+                    self.emit("unreachable");
+                    self.terminated = true;
+                }
+            }
+            StmtKind::Expect(cond_expr) => {
+                let (cv, _) = self.emit_expr(cond_expr);
+                let ok_lbl = self.next_lbl("expect.ok");
+                let fail_lbl = self.next_lbl("expect.fail");
+                self.emit_cond_br(&cv, &ok_lbl, &fail_lbl);
+
+                self.start_block(&fail_lbl);
+                self.free_mem_from_depth(0);
+                let line = stmt.span.line;
+                if self.test_ctx != TestContext::None {
+                    self.decls.declare_printf();
+                    let fmt = self.str_ptr(&format!("    expectation failed at line {line}\n"));
+                    let c = self.next_reg();
+                    self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt})"));
+                    self.emit_ret("ret i1 false".to_string());
+                } else {
+                    self.decls.declare_printf();
+                    self.decls.declare_exit();
+                    let fmt = self.str_ptr(&format!("runtime error: expectation failed at line {line}\n"));
+                    let c = self.next_reg();
+                    self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt})"));
+                    self.emit("call void @exit(i32 1)");
+                    self.emit("unreachable");
+                    self.terminated = true;
+                }
+
+                self.start_block(&ok_lbl);
+            }
             StmtKind::Give(opt) => {
                 // Evaluate return expression BEFORE freeing any scoped memory blocks!
-                let ret_line = match opt {
-                    Some(e) => {
-                        let (v, t) = self.emit_expr(e);
-                        let cv = self.coerce(v, &t, &self.current_ret.clone());
-                        format!("ret {} {cv}", self.current_ret.llvm_name())
-                    }
-                    None => {
-                        if self.in_main {
-                            "ret i32 0".to_string()
-                        } else {
-                            "ret void".to_string()
+                let ret_line = if self.in_can_fail {
+                    let cur_ret = self.current_ret.clone();
+                    let packed = match opt {
+                        Some(e) => {
+                            let (v, t) = self.emit_expr(e);
+                            self.emit_pack_ok(&cur_ret, Some((&v, &t)))
+                        }
+                        None => self.emit_pack_ok(&cur_ret, None),
+                    };
+                    format!("ret {} {packed}", Self::fallible_ret_llvm(&cur_ret))
+                } else if self.test_ctx != TestContext::None {
+                    "ret i1 true".to_string()
+                } else {
+                    match opt {
+                        Some(e) => {
+                            let (v, t) = self.emit_expr(e);
+                            let cv = self.coerce(v, &t, &self.current_ret.clone());
+                            format!("ret {} {cv}", self.current_ret.llvm_name())
+                        }
+                        None => {
+                            if self.in_main {
+                                "ret i32 0".to_string()
+                            } else {
+                                "ret void".to_string()
+                            }
                         }
                     }
                 };
@@ -1717,9 +1978,347 @@ impl Emitter {
         lines.push("}".to_string());
         self.functions.push(lines.join("\n"));
     }
+    fn emit_fuzz_value(&mut self, seed_slot: &str, iter_reg: &str, param_idx: usize, ty: &Type) -> String {
+        let raw = self.next_reg();
+        self.emit(format!("{raw} = call i64 @__i_xorshift64(ptr {seed_slot})"));
+        let shifted = if param_idx == 0 {
+            iter_reg.to_string()
+        } else {
+            let s = self.next_reg();
+            self.emit(format!("{s} = add i64 {iter_reg}, {param_idx}"));
+            s
+        };
+        let is_edge = self.next_reg();
+        self.emit(format!("{is_edge} = icmp ult i64 {iter_reg}, 5"));
+        let edge_idx = self.next_reg();
+        self.emit(format!("{edge_idx} = urem i64 {shifted}, 5"));
+        let e0 = self.next_reg();
+        let e1 = self.next_reg();
+        let e2 = self.next_reg();
+        let e3 = self.next_reg();
+        self.emit(format!("{e0} = icmp eq i64 {edge_idx}, 0"));
+        self.emit(format!("{e1} = icmp eq i64 {edge_idx}, 1"));
+        self.emit(format!("{e2} = icmp eq i64 {edge_idx}, 2"));
+        self.emit(format!("{e3} = icmp eq i64 {edge_idx}, 3"));
+
+        match ty {
+            Type::Int64 => {
+                let s1 = self.next_reg();
+                let s2 = self.next_reg();
+                let s3 = self.next_reg();
+                let s4 = self.next_reg();
+                let out = self.next_reg();
+                self.emit(format!("{s1} = select i1 {e3}, i64 9223372036854775807, i64 -9223372036854775808"));
+                self.emit(format!("{s2} = select i1 {e2}, i64 -1, i64 {s1}"));
+                self.emit(format!("{s3} = select i1 {e1}, i64 1, i64 {s2}"));
+                self.emit(format!("{s4} = select i1 {e0}, i64 0, i64 {s3}"));
+                self.emit(format!("{out} = select i1 {is_edge}, i64 {s4}, i64 {raw}"));
+                out
+            }
+            Type::Int32 => {
+                let tr = self.next_reg();
+                let s1 = self.next_reg();
+                let s2 = self.next_reg();
+                let s3 = self.next_reg();
+                let s4 = self.next_reg();
+                let out = self.next_reg();
+                self.emit(format!("{tr} = trunc i64 {raw} to i32"));
+                self.emit(format!("{s1} = select i1 {e3}, i32 2147483647, i32 -2147483648"));
+                self.emit(format!("{s2} = select i1 {e2}, i32 -1, i32 {s1}"));
+                self.emit(format!("{s3} = select i1 {e1}, i32 1, i32 {s2}"));
+                self.emit(format!("{s4} = select i1 {e0}, i32 0, i32 {s3}"));
+                self.emit(format!("{out} = select i1 {is_edge}, i32 {s4}, i32 {tr}"));
+                out
+            }
+            Type::UInt8 => {
+                let tr = self.next_reg();
+                let s1 = self.next_reg();
+                let s2 = self.next_reg();
+                let s3 = self.next_reg();
+                let s4 = self.next_reg();
+                let out = self.next_reg();
+                self.emit(format!("{tr} = trunc i64 {raw} to i8"));
+                self.emit(format!("{s1} = select i1 {e3}, i8 127, i8 128"));
+                self.emit(format!("{s2} = select i1 {e2}, i8 255, i8 {s1}"));
+                self.emit(format!("{s3} = select i1 {e1}, i8 1, i8 {s2}"));
+                self.emit(format!("{s4} = select i1 {e0}, i8 0, i8 {s3}"));
+                self.emit(format!("{out} = select i1 {is_edge}, i8 {s4}, i8 {tr}"));
+                out
+            }
+            Type::Float64 => {
+                let masked = self.next_reg();
+                let fp = self.next_reg();
+                let scaled = self.next_reg();
+                let s1 = self.next_reg();
+                let s2 = self.next_reg();
+                let s3 = self.next_reg();
+                let s4 = self.next_reg();
+                let out = self.next_reg();
+                self.emit(format!("{masked} = srem i64 {raw}, 1000000000"));
+                self.emit(format!("{fp} = sitofp i64 {masked} to double"));
+                self.emit(format!("{scaled} = fdiv double {fp}, 1000.0"));
+                self.emit(format!("{s1} = select i1 {e3}, double 1.0e12, double -1.0e12"));
+                self.emit(format!("{s2} = select i1 {e2}, double -1.0, double {s1}"));
+                self.emit(format!("{s3} = select i1 {e1}, double 1.0, double {s2}"));
+                self.emit(format!("{s4} = select i1 {e0}, double 0.0, double {s3}"));
+                self.emit(format!("{out} = select i1 {is_edge}, double {s4}, double {scaled}"));
+                out
+            }
+            Type::Bool => {
+                let tr = self.next_reg();
+                let out = self.next_reg();
+                self.emit(format!("{tr} = trunc i64 {raw} to i1"));
+                self.emit(format!("{out} = select i1 {is_edge}, i1 {e1}, i1 {tr}"));
+                out
+            }
+            _ => Self::zero_value(ty).to_string(),
+        }
+    }
+
+    fn emit_xorshift64_fn(&mut self) {
+        self.functions.push(
+            "\
+define i64 @__i_xorshift64(ptr %state) {
+entry:
+  %s0 = load i64, ptr %state
+  %sh1 = shl i64 %s0, 13
+  %s1 = xor i64 %s0, %sh1
+  %sh2 = lshr i64 %s1, 7
+  %s2 = xor i64 %s1, %sh2
+  %sh3 = shl i64 %s2, 17
+  %s3 = xor i64 %s2, %sh3
+  store i64 %s3, ptr %state
+  ret i64 %s3
+}"
+            .to_string(),
+        );
+    }
+
+    fn emit_test_main(&mut self, tests: &[(String, String)], const_stmts: &[&Stmt]) {
+        self.reg_id = 0;
+        self.lbl_id = 0;
+        self.terminated = false;
+        self.current_ret = Type::Int32;
+        self.in_main = true;
+        self.in_can_fail = false;
+        self.test_ctx = TestContext::None;
+        self.scopes = vec![HashMap::new()];
+        self.mem_stack.clear();
+        self.loop_stack.clear();
+        self.entry_allocas.clear();
+        self.body.clear();
+        self.decls.declare_printf();
+
+        for s in const_stmts {
+            self.emit_stmt(s);
+        }
+
+        let passed_slot = self.alloc_entry("i64");
+        let failed_slot = self.alloc_entry("i64");
+        self.emit(format!("store i64 0, ptr {passed_slot}"));
+        self.emit(format!("store i64 0, ptr {failed_slot}"));
+
+        for (fn_name, test_name) in tests {
+            let ok = self.next_reg();
+            self.emit(format!("{ok} = call i1 @{fn_name}()"));
+            let pass_lbl = self.next_lbl("test.pass");
+            let fail_lbl = self.next_lbl("test.fail");
+            let next_lbl = self.next_lbl("test.next");
+            self.emit_cond_br(&ok, &pass_lbl, &fail_lbl);
+
+            self.start_block(&pass_lbl);
+            let pfmt = self.str_ptr("  \x1b[1;32mPASS\x1b[0m %s\n");
+            let nm_p = self.str_ptr(test_name);
+            let c1 = self.next_reg();
+            self.emit(format!("{c1} = call i32 (ptr, ...) @printf(ptr {pfmt}, ptr {nm_p})"));
+            let pv = self.next_reg();
+            let pv2 = self.next_reg();
+            self.emit(format!("{pv} = load i64, ptr {passed_slot}"));
+            self.emit(format!("{pv2} = add i64 {pv}, 1"));
+            self.emit(format!("store i64 {pv2}, ptr {passed_slot}"));
+            self.emit_br(&next_lbl);
+
+            self.start_block(&fail_lbl);
+            let ffmt = self.str_ptr("  \x1b[1;31mFAIL\x1b[0m %s\n");
+            let nm_f = self.str_ptr(test_name);
+            let c2 = self.next_reg();
+            self.emit(format!("{c2} = call i32 (ptr, ...) @printf(ptr {ffmt}, ptr {nm_f})"));
+            let fv = self.next_reg();
+            let fv2 = self.next_reg();
+            self.emit(format!("{fv} = load i64, ptr {failed_slot}"));
+            self.emit(format!("{fv2} = add i64 {fv}, 1"));
+            self.emit(format!("store i64 {fv2}, ptr {failed_slot}"));
+            self.emit_br(&next_lbl);
+
+            self.start_block(&next_lbl);
+        }
+
+        let p_tot = self.next_reg();
+        let f_tot = self.next_reg();
+        self.emit(format!("{p_tot} = load i64, ptr {passed_slot}"));
+        self.emit(format!("{f_tot} = load i64, ptr {failed_slot}"));
+        let sum_fmt = self.str_ptr("\ntest result: %lld passed, %lld failed\n");
+        let cs = self.next_reg();
+        self.emit(format!(
+            "{cs} = call i32 (ptr, ...) @printf(ptr {sum_fmt}, i64 {p_tot}, i64 {f_tot})"
+        ));
+        let any_fail = self.next_reg();
+        let exit_code = self.next_reg();
+        self.emit(format!("{any_fail} = icmp ne i64 {f_tot}, 0"));
+        self.emit(format!("{exit_code} = select i1 {any_fail}, i32 1, i32 0"));
+        self.emit_ret(format!("ret i32 {exit_code}"));
+        self.finish_function("define i32 @main(i32 %argc, ptr %argv)".to_string());
+    }
+
+    fn emit_fuzz_main(
+        &mut self,
+        fuzzes: &[(String, String, Vec<FuzzParam>)],
+        runs: u64,
+        const_stmts: &[&Stmt],
+    ) {
+        self.reg_id = 0;
+        self.lbl_id = 0;
+        self.terminated = false;
+        self.current_ret = Type::Int32;
+        self.in_main = true;
+        self.in_can_fail = false;
+        self.test_ctx = TestContext::None;
+        self.scopes = vec![HashMap::new()];
+        self.mem_stack.clear();
+        self.loop_stack.clear();
+        self.entry_allocas.clear();
+        self.body.clear();
+        self.decls.declare_printf();
+
+        for s in const_stmts {
+            self.emit_stmt(s);
+        }
+
+        let passed_slot = self.alloc_entry("i64");
+        let failed_slot = self.alloc_entry("i64");
+        let runs_total = runs.max(1) as i64;
+        self.emit(format!("store i64 0, ptr {passed_slot}"));
+        self.emit(format!("store i64 0, ptr {failed_slot}"));
+
+        for (idx, (fn_name, fuzz_name, params)) in fuzzes.iter().enumerate() {
+            let seed_slot = self.alloc_entry("i64");
+            let iter_slot = self.alloc_entry("i64");
+            let had_fail_slot = self.alloc_entry("i1");
+            // 0x9E3779B97F4A7C15 mixed with fuzz index for deterministic distinct streams
+            let init_seed = (-7046029254386353131i64).wrapping_add((idx as i64).wrapping_mul(1000003));
+            let safe_seed = if init_seed == 0 { 1 } else { init_seed };
+            self.emit(format!("store i64 {safe_seed}, ptr {seed_slot}"));
+            self.emit(format!("store i64 0, ptr {iter_slot}"));
+            self.emit(format!("store i1 false, ptr {had_fail_slot}"));
+
+            let cond_lbl = self.next_lbl("fuzz.cond");
+            let body_lbl = self.next_lbl("fuzz.body");
+            let fail_lbl = self.next_lbl("fuzz.fail");
+            let step_lbl = self.next_lbl("fuzz.step");
+            let done_lbl = self.next_lbl("fuzz.done");
+            let pass_lbl = self.next_lbl("fuzz.pass");
+            let next_lbl = self.next_lbl("fuzz.next");
+
+            self.emit_br(&cond_lbl);
+            self.start_block(&cond_lbl);
+            let cur_i = self.next_reg();
+            let more = self.next_reg();
+            self.emit(format!("{cur_i} = load i64, ptr {iter_slot}"));
+            self.emit(format!("{more} = icmp ult i64 {cur_i}, {runs_total}"));
+            self.emit_cond_br(&more, &body_lbl, &done_lbl);
+
+            self.start_block(&body_lbl);
+            let mut call_args = Vec::new();
+            let mut saved_vals = Vec::new();
+            for (pi, p) in params.iter().enumerate() {
+                let v = self.emit_fuzz_value(&seed_slot, &cur_i, pi, &p.ty);
+                call_args.push(format!("{} {v}", p.ty.llvm_name()));
+                saved_vals.push((p.name.clone(), v, p.ty.clone()));
+            }
+            let ok = self.next_reg();
+            self.emit(format!("{ok} = call i1 @{fn_name}({})", call_args.join(", ")));
+            self.emit_cond_br(&ok, &step_lbl, &fail_lbl);
+
+            self.start_block(&fail_lbl);
+            let ffmt = self.str_ptr("  \x1b[1;31mFAIL\x1b[0m %s (run %lld) — counterexample: ");
+            let nm_f = self.str_ptr(fuzz_name);
+            let cf = self.next_reg();
+            self.emit(format!(
+                "{cf} = call i32 (ptr, ...) @printf(ptr {ffmt}, ptr {nm_f}, i64 {cur_i})"
+            ));
+            for (si, (pname, v, pty)) in saved_vals.into_iter().enumerate() {
+                let prefix = if si == 0 {
+                    format!("{pname} = ")
+                } else {
+                    format!(", {pname} = ")
+                };
+                let pfx_ptr = self.str_ptr(&prefix);
+                let cp = self.next_reg();
+                self.emit(format!("{cp} = call i32 (ptr, ...) @printf(ptr {pfx_ptr})"));
+                self.emit_print_value(v, &pty, false);
+            }
+            let nl = self.str_ptr("\n");
+            let cnl = self.next_reg();
+            self.emit(format!("{cnl} = call i32 (ptr, ...) @printf(ptr {nl})"));
+            self.emit(format!("store i1 true, ptr {had_fail_slot}"));
+            let fv = self.next_reg();
+            let fv2 = self.next_reg();
+            self.emit(format!("{fv} = load i64, ptr {failed_slot}"));
+            self.emit(format!("{fv2} = add i64 {fv}, 1"));
+            self.emit(format!("store i64 {fv2}, ptr {failed_slot}"));
+            self.emit_br(&done_lbl);
+
+            self.start_block(&step_lbl);
+            let ni = self.next_reg();
+            self.emit(format!("{ni} = add i64 {cur_i}, 1"));
+            self.emit(format!("store i64 {ni}, ptr {iter_slot}"));
+            self.emit_br(&cond_lbl);
+
+            self.start_block(&done_lbl);
+            let failed = self.next_reg();
+            self.emit(format!("{failed} = load i1, ptr {had_fail_slot}"));
+            self.emit_cond_br(&failed, &next_lbl, &pass_lbl);
+
+            self.start_block(&pass_lbl);
+            let pfmt = self.str_ptr("  \x1b[1;32mPASS\x1b[0m %s (%lld runs)\n");
+            let nm_p = self.str_ptr(fuzz_name);
+            let cp = self.next_reg();
+            self.emit(format!(
+                "{cp} = call i32 (ptr, ...) @printf(ptr {pfmt}, ptr {nm_p}, i64 {runs_total})"
+            ));
+            let pv = self.next_reg();
+            let pv2 = self.next_reg();
+            self.emit(format!("{pv} = load i64, ptr {passed_slot}"));
+            self.emit(format!("{pv2} = add i64 {pv}, 1"));
+            self.emit(format!("store i64 {pv2}, ptr {passed_slot}"));
+            self.emit_br(&next_lbl);
+
+            self.start_block(&next_lbl);
+        }
+
+        let p_tot = self.next_reg();
+        let f_tot = self.next_reg();
+        self.emit(format!("{p_tot} = load i64, ptr {passed_slot}"));
+        self.emit(format!("{f_tot} = load i64, ptr {failed_slot}"));
+        let sum_fmt = self.str_ptr("\nfuzz result: %lld passed, %lld failed\n");
+        let cs = self.next_reg();
+        self.emit(format!(
+            "{cs} = call i32 (ptr, ...) @printf(ptr {sum_fmt}, i64 {p_tot}, i64 {f_tot})"
+        ));
+        let any_fail = self.next_reg();
+        let exit_code = self.next_reg();
+        self.emit(format!("{any_fail} = icmp ne i64 {f_tot}, 0"));
+        self.emit(format!("{exit_code} = select i1 {any_fail}, i32 1, i32 0"));
+        self.emit_ret(format!("ret i32 {exit_code}"));
+        self.finish_function("define i32 @main(i32 %argc, ptr %argv)".to_string());
+    }
 }
 
 pub fn emit_llvm_ir(program: &Program) -> String {
+    emit_llvm_ir_with_mode(program, CompileMode::Normal)
+}
+
+pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
     let mut em = Emitter::new();
 
     // Pass 1: register groups, functions, externals, and top-level const globals.
@@ -1728,10 +2327,10 @@ pub fn emit_llvm_ir(program: &Program) -> String {
             StmtKind::Group { name, fields } => {
                 em.groups.insert(name.clone(), fields.clone());
             }
-            StmtKind::Fn { name, params, return_type, .. } => {
+            StmtKind::Fn { name, params, return_type, can_fail, .. } => {
                 em.fn_sigs.insert(
                     name.clone(),
-                    (params.iter().map(|p| p.ty.clone()).collect(), return_type.clone()),
+                    (params.iter().map(|p| p.ty.clone()).collect(), return_type.clone(), *can_fail),
                 );
             }
             StmtKind::External { name, params, return_type } => {
@@ -1742,7 +2341,7 @@ pub fn emit_llvm_ir(program: &Program) -> String {
                     .collect::<Vec<_>>()
                     .join(", ");
                 em.decls.declare_once(name, &return_type.llvm_name(), &llvm_params);
-                em.fn_sigs.insert(name.clone(), (ptypes, return_type.clone()));
+                em.fn_sigs.insert(name.clone(), (ptypes, return_type.clone(), false));
             }
             StmtKind::Let { name, is_const: true, annotation, value } => {
                 let ty = annotation.clone().unwrap_or_else(|| em.infer_const_type(value));
@@ -1760,12 +2359,14 @@ pub fn emit_llvm_ir(program: &Program) -> String {
 
     // Pass 2: emit user functions.
     for stmt in &program.statements {
-        if let StmtKind::Fn { name, params, return_type, body } = &stmt.kind {
+        if let StmtKind::Fn { name, params, return_type, can_fail, body, .. } = &stmt.kind {
             em.reg_id = 0;
             em.lbl_id = 0;
             em.terminated = false;
             em.current_ret = return_type.clone();
             em.in_main = false;
+            em.in_can_fail = *can_fail;
+            em.test_ctx = TestContext::None;
             em.scopes = vec![HashMap::new()];
             em.mem_stack.clear();
             em.loop_stack.clear();
@@ -1788,51 +2389,170 @@ pub fn emit_llvm_ir(program: &Program) -> String {
                 em.emit_stmt(s);
             }
             if !em.terminated {
-                let fallback = if *return_type == Type::Void {
+                em.free_mem_from_depth(0);
+                let fallback = if *can_fail {
+                    let packed = em.emit_pack_ok(return_type, None);
+                    format!("ret {} {packed}", Emitter::fallible_ret_llvm(return_type))
+                } else if *return_type == Type::Void {
                     "ret void".to_string()
                 } else {
                     format!("ret {} {}", return_type.llvm_name(), Emitter::zero_value(return_type))
                 };
                 em.emit_ret(fallback);
             }
-            em.finish_function(format!("define {} @{name}({sig})", return_type.llvm_name()));
+            let ret_llvm = if *can_fail {
+                Emitter::fallible_ret_llvm(return_type)
+            } else {
+                return_type.llvm_name()
+            };
+            em.finish_function(format!("define {ret_llvm} @{name}({sig})"));
         }
     }
 
-    // Pass 3: emit @main(i32 %argc, ptr %argv).
-    em.reg_id = 0;
-    em.lbl_id = 0;
-    em.terminated = false;
-    em.current_ret = Type::Int32;
-    em.in_main = true;
-    em.scopes = vec![HashMap::new()];
-    em.mem_stack.clear();
-    em.loop_stack.clear();
-    em.entry_allocas.clear();
-    em.body.clear();
+    let const_stmts: Vec<&Stmt> = program
+        .statements
+        .iter()
+        .filter(|s| matches!(s.kind, StmtKind::Let { is_const: true, .. }))
+        .collect();
 
-    for stmt in &program.statements {
-        if !matches!(
-            stmt.kind,
-            StmtKind::Fn { .. }
-                | StmtKind::Group { .. }
-                | StmtKind::External { .. }
-                | StmtKind::Link(_)
-                | StmtKind::Use(_)
-        ) {
-            em.emit_stmt(stmt);
+    // Pass 3/4: emit entry point according to compile mode.
+    match mode {
+        CompileMode::Test => {
+            let mut tests = Vec::new();
+            let mut idx = 0usize;
+            for stmt in &program.statements {
+                if let StmtKind::Test { name, body } = &stmt.kind {
+                    let fn_name = format!("__i_test_{idx}");
+                    idx += 1;
+                    em.reg_id = 0;
+                    em.lbl_id = 0;
+                    em.terminated = false;
+                    em.current_ret = Type::Bool;
+                    em.in_main = false;
+                    em.in_can_fail = false;
+                    em.test_ctx = TestContext::Test;
+                    em.scopes = vec![HashMap::new()];
+                    em.mem_stack.clear();
+                    em.loop_stack.clear();
+                    em.entry_allocas.clear();
+                    em.body.clear();
+                    for s in body {
+                        em.emit_stmt(s);
+                    }
+                    if !em.terminated {
+                        em.free_mem_from_depth(0);
+                        em.emit_ret("ret i1 true".to_string());
+                    }
+                    em.finish_function(format!("define i1 @{fn_name}()"));
+                    tests.push((fn_name, name.clone()));
+                }
+            }
+            em.emit_test_main(&tests, &const_stmts);
+        }
+        CompileMode::Fuzz { runs } => {
+            em.emit_xorshift64_fn();
+            let mut fuzzes = Vec::new();
+            let mut idx = 0usize;
+            for stmt in &program.statements {
+                if let StmtKind::Fuzz { name, params, body } = &stmt.kind {
+                    let fn_name = format!("__i_fuzz_body_{idx}");
+                    idx += 1;
+                    em.reg_id = 0;
+                    em.lbl_id = 0;
+                    em.terminated = false;
+                    em.current_ret = Type::Bool;
+                    em.in_main = false;
+                    em.in_can_fail = false;
+                    em.test_ctx = TestContext::FuzzBody;
+                    em.scopes = vec![HashMap::new()];
+                    em.mem_stack.clear();
+                    em.loop_stack.clear();
+                    em.entry_allocas.clear();
+                    em.body.clear();
+
+                    let sig = params
+                        .iter()
+                        .map(|p| format!("{} %.arg.{}", p.ty.llvm_name(), p.name))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    for p in params {
+                        let slot = em.alloc_entry(&p.ty.llvm_name());
+                        em.emit(format!("store {} %.arg.{}, ptr {slot}", p.ty.llvm_name(), p.name));
+                        if let Some(scope) = em.scopes.last_mut() {
+                            scope.insert(p.name.clone(), Slot { ptr: slot, ty: p.ty.clone() });
+                        }
+                    }
+                    for s in body {
+                        em.emit_stmt(s);
+                    }
+                    if !em.terminated {
+                        em.free_mem_from_depth(0);
+                        em.emit_ret("ret i1 true".to_string());
+                    }
+                    em.finish_function(format!("define i1 @{fn_name}({sig})"));
+                    fuzzes.push((fn_name, name.clone(), params.clone()));
+                }
+            }
+            em.emit_fuzz_main(&fuzzes, runs, &const_stmts);
+        }
+        CompileMode::Normal | CompileMode::Wasm => {
+            let has_top_level = program.statements.iter().any(|stmt| {
+                !matches!(
+                    stmt.kind,
+                    StmtKind::Fn { .. }
+                        | StmtKind::Group { .. }
+                        | StmtKind::External { .. }
+                        | StmtKind::Link(_)
+                        | StmtKind::Use(_)
+                        | StmtKind::Test { .. }
+                        | StmtKind::Fuzz { .. }
+                )
+            });
+
+            if mode == CompileMode::Normal || has_top_level {
+                em.reg_id = 0;
+                em.lbl_id = 0;
+                em.terminated = false;
+                em.current_ret = Type::Int32;
+                em.in_main = true;
+                em.in_can_fail = false;
+                em.test_ctx = TestContext::None;
+                em.scopes = vec![HashMap::new()];
+                em.mem_stack.clear();
+                em.loop_stack.clear();
+                em.entry_allocas.clear();
+                em.body.clear();
+
+                for stmt in &program.statements {
+                    if !matches!(
+                        stmt.kind,
+                        StmtKind::Fn { .. }
+                            | StmtKind::Group { .. }
+                            | StmtKind::External { .. }
+                            | StmtKind::Link(_)
+                            | StmtKind::Use(_)
+                            | StmtKind::Test { .. }
+                            | StmtKind::Fuzz { .. }
+                    ) {
+                        em.emit_stmt(stmt);
+                    }
+                }
+                if !em.terminated {
+                    em.free_mem_from_depth(0);
+                    em.emit_ret("ret i32 0".to_string());
+                }
+                em.finish_function("define i32 @main(i32 %argc, ptr %argv)".to_string());
+            }
         }
     }
-    if !em.terminated {
-        em.free_mem_from_depth(0);
-        em.emit_ret("ret i32 0".to_string());
-    }
-    em.finish_function("define i32 @main(i32 %argc, ptr %argv)".to_string());
 
     // Assemble full module text.
     let mut out = String::new();
     let _ = writeln!(out, "; ModuleID = \"i_lang_module\"");
-    let _ = writeln!(out, "; Generated by I Programming Language v1.0.0 (opaque pointers)");
+    let _ = writeln!(out, "; Generated by I Programming Language v2.0.0 (opaque pointers)");
+    if mode == CompileMode::Wasm {
+        let _ = writeln!(out, "target triple = \"wasm32-unknown-unknown\"");
+    }
     let _ = writeln!(out);
 
     if em.uses_list {

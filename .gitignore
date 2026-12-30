@@ -2,6 +2,8 @@
 *.ll
 *.out
 *.exe
+*.wasm
+.i-cache/
 build_*
 i_milestone3_tmp.txt
 demo_app/

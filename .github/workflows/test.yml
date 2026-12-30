@@ -39,6 +39,9 @@ jobs:
           ./target/release/i check examples/milestone3.i
           ./target/release/i check examples/milestone4.i
           ./target/release/i check examples/showcase.i
+          ./target/release/i check examples/wasm_math.i
+          ./target/release/i check examples/v2_ai_era.i --json
+          ./target/release/i check examples/v2_ai_era.i --json
 
       - name: Run examples/hello.i
         run: ./target/release/i run examples/hello.i
@@ -57,6 +60,18 @@ jobs:
 
       - name: Run examples/showcase.i
         run: ./target/release/i run examples/showcase.i
+
+      - name: Run examples/v2_ai_era.i
+        run: ./target/release/i run examples/v2_ai_era.i
+
+      - name: Run built-in tests on examples/v2_ai_era.i
+        run: ./target/release/i test examples/v2_ai_era.i
+
+      - name: Run built-in fuzzer on examples/v2_ai_era.i
+        run: ./target/release/i fuzz examples/v2_ai_era.i --runs 200
+
+      - name: Print AI specification with i prompt
+        run: ./target/release/i prompt
 
       - name: Test i new starter project
         run: ./target/release/i new demo_app && ./target/release/i run demo_app/main.i

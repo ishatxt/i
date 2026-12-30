@@ -1,6 +1,6 @@
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, Expr, ExprKind, GroupField, InterpPart, NamedArg, Param,
-    Program, RepeatKind, Stmt, StmtKind, Type, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, Effect, Expr, ExprKind, FuzzParam, GroupField, InterpPart,
+    NamedArg, Param, Program, RepeatKind, Stmt, StmtKind, Type, UnaryOp,
 };
 use crate::error::Diagnostic;
 use crate::lexer;
@@ -226,6 +226,40 @@ impl<'a> Parser<'a> {
         Some(params)
     }
 
+    fn parse_effects(&mut self) -> Option<Vec<Effect>> {
+        let mut effects = Vec::new();
+        loop {
+            let tok = self.peek(0).clone();
+            let eff_name = match &tok.kind {
+                TokenKind::Memory => Some("memory"),
+                TokenKind::Ident(s) => Some(s.as_str()),
+                _ => None,
+            };
+            match eff_name.and_then(Effect::from_name) {
+                Some(eff) => {
+                    self.pos += 1;
+                    effects.push(eff);
+                }
+                None => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            tok.span.clone(),
+                            format!("expected effect name after 'needs' (got {})", tok.kind.describe()),
+                        )
+                        .with_hint("Valid effects are: io, files, memory, ffi (for example: needs files, io)."),
+                    );
+                    return None;
+                }
+            }
+            if matches!(self.peek(0).kind, TokenKind::Comma) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Some(effects)
+    }
+
     pub fn parse_program(&mut self) -> Program {
         let mut statements = Vec::new();
         self.skip_newlines();
@@ -293,12 +327,89 @@ impl<'a> Parser<'a> {
                 } else {
                     Type::Void
                 };
+                let mut effects = Vec::new();
+                let mut can_fail = false;
+                loop {
+                    if matches!(self.peek(0).kind, TokenKind::Needs) {
+                        self.pos += 1;
+                        let parsed = self.parse_effects()?;
+                        for e in parsed {
+                            if !effects.contains(&e) {
+                                effects.push(e);
+                            }
+                        }
+                    } else if matches!(self.peek(0).kind, TokenKind::Can) {
+                        self.pos += 1;
+                        if !matches!(self.peek(0).kind, TokenKind::Fail) {
+                            let bad = self.peek(0).clone();
+                            self.diags.push(
+                                Diagnostic::error(
+                                    bad.span.clone(),
+                                    format!("expected 'fail' after 'can' (got {})", bad.kind.describe()),
+                                )
+                                .with_hint("Write fallible functions like: to divide(a: int64, b: int64) -> int64 can fail:"),
+                            );
+                            return None;
+                        }
+                        self.pos += 1;
+                        can_fail = true;
+                    } else {
+                        break;
+                    }
+                }
                 self.expect_colon();
                 let body = self.parse_block();
                 Some(Stmt {
-                    kind: StmtKind::Fn { name, params, return_type, body },
+                    kind: StmtKind::Fn {
+                        name,
+                        params,
+                        return_type,
+                        effects,
+                        can_fail,
+                        body,
+                    },
                     span: tok.span,
                 })
+            }
+            TokenKind::Test => {
+                self.pos += 1;
+                let (name, _) = self.expect_str("test name")?;
+                self.expect_colon();
+                let body = self.parse_block();
+                Some(Stmt { kind: StmtKind::Test { name, body }, span: tok.span })
+            }
+            TokenKind::Fuzz => {
+                self.pos += 1;
+                let (name, _) = self.expect_str("fuzz name")?;
+                if !matches!(self.peek(0).kind, TokenKind::With) {
+                    let bad = self.peek(0).clone();
+                    self.diags.push(
+                        Diagnostic::error(
+                            bad.span.clone(),
+                            format!("expected 'with' in fuzz block (got {})", bad.kind.describe()),
+                        )
+                        .with_hint("Write fuzz tests like: fuzz \"identity\" with x: int64:"),
+                    );
+                    return None;
+                }
+                self.pos += 1;
+                let mut params = Vec::new();
+                loop {
+                    let (pname, pspan) = self.expect_ident("fuzz parameter name")?;
+                    if !self.expect_colon() {
+                        return None;
+                    }
+                    let pty = self.parse_type()?;
+                    params.push(FuzzParam { name: pname, ty: pty, span: pspan });
+                    if matches!(self.peek(0).kind, TokenKind::Comma) {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_colon();
+                let body = self.parse_block();
+                Some(Stmt { kind: StmtKind::Fuzz { name, params, body }, span: tok.span })
             }
             TokenKind::Group => {
                 self.pos += 1;
@@ -388,6 +499,18 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_newline_or_eof();
                 Some(Stmt { kind: StmtKind::Give(value), span: tok.span })
+            }
+            TokenKind::Fail => {
+                self.pos += 1;
+                let msg = self.parse_expr()?;
+                self.expect_newline_or_eof();
+                Some(Stmt { kind: StmtKind::Fail(msg), span: tok.span })
+            }
+            TokenKind::Expect => {
+                self.pos += 1;
+                let cond = self.parse_expr()?;
+                self.expect_newline_or_eof();
+                Some(Stmt { kind: StmtKind::Expect(cond), span: tok.span })
             }
             TokenKind::Break => {
                 self.pos += 1;
@@ -729,6 +852,22 @@ impl<'a> Parser<'a> {
                 let target = self.parse_postfix()?;
                 Some(Expr {
                     kind: ExprKind::ValueAt(Box::new(target)),
+                    span: tok.span,
+                })
+            }
+            TokenKind::Try => {
+                self.pos += 1;
+                let inner = self.parse_postfix()?;
+                Some(Expr {
+                    kind: ExprKind::Try(Box::new(inner)),
+                    span: tok.span,
+                })
+            }
+            TokenKind::Move => {
+                self.pos += 1;
+                let (name, _) = self.expect_ident("variable name after 'move'")?;
+                Some(Expr {
+                    kind: ExprKind::Move(name),
                     span: tok.span,
                 })
             }

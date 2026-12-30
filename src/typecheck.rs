@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, Expr, ExprKind, GroupField, InterpPart, Program, RepeatKind,
-    Stmt, StmtKind, Type, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, Effect, Expr, ExprKind, GroupField, InterpPart, Program,
+    RepeatKind, Stmt, StmtKind, Type, UnaryOp,
 };
 use crate::error::{closest_match, Diagnostic};
 use crate::stdlib::{lookup_builtin, BuiltinKind, BUILTIN_NAMES};
@@ -11,12 +11,16 @@ use crate::token::Span;
 struct FnSig {
     params: Vec<Type>,
     return_type: Type,
+    effects: Vec<Effect>,
+    can_fail: bool,
 }
 
 #[derive(Clone)]
 struct VarInfo {
     ty: Type,
     is_const: bool,
+    moved_at: Option<Span>,
+    from_local_ptr: bool,
 }
 
 pub fn is_assignable(target: &Type, value: &Type) -> bool {
@@ -95,13 +99,39 @@ pub fn promote_numeric(a: &Type, b: &Type) -> Type {
     Type::Int8
 }
 
+fn is_movable_type(ty: &Type) -> bool {
+    matches!(ty, Type::List(_) | Type::Mem | Type::Group(_))
+}
+
+fn all_effects() -> HashSet<Effect> {
+    let mut set = HashSet::new();
+    set.insert(Effect::Io);
+    set.insert(Effect::Files);
+    set.insert(Effect::Memory);
+    set.insert(Effect::Ffi);
+    set
+}
+
+fn effect_reason(effect: Effect) -> &'static str {
+    match effect {
+        Effect::Io => "print or read input",
+        Effect::Files => "access files",
+        Effect::Memory => "use raw memory or pointers",
+        Effect::Ffi => "call external C functions",
+    }
+}
+
 struct Checker {
     fns: HashMap<String, FnSig>,
     groups: HashMap<String, Vec<GroupField>>,
     consts: HashMap<String, Type>,
     scopes: Vec<HashMap<String, VarInfo>>,
     current_ret: Type,
+    current_fn_name: String,
+    allowed_effects: HashSet<Effect>,
     in_fn: bool,
+    in_can_fail: bool,
+    in_verify: bool,
     loop_depth: usize,
     diags: Vec<Diagnostic>,
 }
@@ -114,9 +144,34 @@ impl Checker {
             consts: HashMap::new(),
             scopes: vec![HashMap::new()],
             current_ret: Type::Void,
+            current_fn_name: String::new(),
+            allowed_effects: all_effects(),
             in_fn: false,
+            in_can_fail: false,
+            in_verify: false,
             loop_depth: 0,
             diags: Vec::new(),
+        }
+    }
+
+    fn require_effect(&mut self, effect: Effect, span: &Span, action_hint: &str) {
+        if !self.allowed_effects.contains(&effect) {
+            let eff_name = effect.display_name();
+            let fn_name = if self.current_fn_name.is_empty() {
+                "this function"
+            } else {
+                &self.current_fn_name
+            };
+            self.diags.push(
+                Diagnostic::error(
+                    span.clone(),
+                    format!("function '{fn_name}' cannot {action_hint} without effect '{eff_name}'"),
+                )
+                .with_hint(format!(
+                    "Add 'needs {eff_name}' to function '{fn_name}' so it is allowed to {}.",
+                    effect_reason(effect)
+                )),
+            );
         }
     }
 
@@ -129,7 +184,35 @@ impl Checker {
         self.consts.get(name).map(|ty| VarInfo {
             ty: ty.clone(),
             is_const: true,
+            moved_at: None,
+            from_local_ptr: false,
         })
+    }
+
+    fn lookup_var_mut(&mut self, name: &str) -> Option<&mut VarInfo> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(info) = scope.get_mut(name) {
+                return Some(info);
+            }
+        }
+        None
+    }
+
+    fn check_not_moved(&mut self, name: &str, span: &Span) {
+        if let Some(info) = self.lookup_var(name) {
+            if let Some(move_span) = info.moved_at {
+                self.diags.push(
+                    Diagnostic::error(
+                        span.clone(),
+                        format!("use of moved variable '{name}'"),
+                    )
+                    .with_hint(format!(
+                        "'{name}' was moved on line {}. Reassign it before using it again.",
+                        move_span.line
+                    )),
+                );
+            }
+        }
     }
 
     fn all_var_names(&self) -> Vec<String> {
@@ -154,9 +237,17 @@ impl Checker {
         names
     }
 
-    fn define_var(&mut self, name: String, ty: Type, is_const: bool) {
+    fn define_var(&mut self, name: String, ty: Type, is_const: bool, from_local_ptr: bool) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, VarInfo { ty, is_const });
+            scope.insert(
+                name,
+                VarInfo {
+                    ty,
+                    is_const,
+                    moved_at: None,
+                    from_local_ptr,
+                },
+            );
         }
     }
 
@@ -188,7 +279,42 @@ impl Checker {
         }
     }
 
+    fn is_fallible_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call { callee, .. } => self
+                .fns
+                .get(callee)
+                .map(|s| s.can_fail)
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn expr_is_local_ptr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::AddressOf(target) => !matches!(target.kind, ExprKind::ValueAt(_)),
+            ExprKind::Ident(name) => self
+                .lookup_var(name)
+                .map(|v| v.ty == Type::Mem || v.from_local_ptr)
+                .unwrap_or(false),
+            ExprKind::Move(name) => self
+                .lookup_var(name)
+                .map(|v| v.ty == Type::Mem || v.from_local_ptr)
+                .unwrap_or(false),
+            ExprKind::Cast { expr: inner, target } => {
+                target.is_pointer_like() && self.expr_is_local_ptr(inner)
+            }
+            ExprKind::Index { target, .. } => self.expr_is_local_ptr(target),
+            _ => false,
+        }
+    }
+
+    /// Checks an expression. `allow_fallible` is true only immediately inside `try` or the LHS of `or`.
     fn check_expr(&mut self, expr: &Expr) -> Type {
+        self.check_expr_inner(expr, false)
+    }
+
+    fn check_expr_inner(&mut self, expr: &Expr, allow_fallible: bool) -> Type {
         match &expr.kind {
             ExprKind::Int(_) => Type::Int64,
             ExprKind::Float(_) => Type::Float64,
@@ -208,7 +334,10 @@ impl Checker {
                 Type::Str
             }
             ExprKind::Ident(name) => match self.lookup_var(name) {
-                Some(info) => info.ty,
+                Some(info) => {
+                    self.check_not_moved(name, &expr.span);
+                    info.ty
+                }
                 None => {
                     let names = self.all_var_names();
                     let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
@@ -227,6 +356,65 @@ impl Checker {
                     Type::Int64
                 }
             },
+            ExprKind::Move(name) => {
+                let Some(info) = self.lookup_var(name) else {
+                    self.diags.push(Diagnostic::error(
+                        expr.span.clone(),
+                        format!("unknown variable '{name}'"),
+                    ));
+                    return Type::Int64;
+                };
+                if info.is_const {
+                    self.diags.push(Diagnostic::error(
+                        expr.span.clone(),
+                        format!("cannot move constant '{name}'"),
+                    ));
+                    return info.ty;
+                }
+                if let Some(prev) = info.moved_at {
+                    self.diags.push(
+                        Diagnostic::error(
+                            expr.span.clone(),
+                            format!("variable '{name}' was already moved"),
+                        )
+                        .with_hint(format!(
+                            "'{name}' was previously moved on line {}. Reassign it before moving again.",
+                            prev.line
+                        )),
+                    );
+                    return info.ty;
+                }
+                if is_movable_type(&info.ty) {
+                    if let Some(slot) = self.lookup_var_mut(name) {
+                        slot.moved_at = Some(expr.span.clone());
+                    }
+                }
+                info.ty
+            }
+            ExprKind::Try(inner) => {
+                if !self.in_can_fail && self.in_fn && !self.in_verify {
+                    self.diags.push(
+                        Diagnostic::error(
+                            expr.span.clone(),
+                            "'try' can only be used inside a 'can fail' function or top-level code",
+                        )
+                        .with_hint(format!(
+                            "Add 'can fail' to function '{}', or handle the error with 'or <default>'.",
+                            self.current_fn_name
+                        )),
+                    );
+                }
+                if !self.is_fallible_expr(inner) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            inner.span.clone(),
+                            "'try' expects a call to a 'can fail' function",
+                        )
+                        .with_hint("Only functions declared with 'can fail' need 'try'."),
+                    );
+                }
+                self.check_expr_inner(inner, true)
+            }
             ExprKind::List(items) => {
                 if items.is_empty() {
                     return Type::List(Box::new(Type::Int64));
@@ -274,6 +462,34 @@ impl Checker {
                         Type::Bool
                     }
                 }
+            }
+            ExprKind::Binary { op: BinaryOp::Or, left, right } if self.is_fallible_expr(left) => {
+                let lt = self.check_expr_inner(left, true);
+                let rt = self.check_expr(right);
+                if lt == Type::Void {
+                    self.diags.push(Diagnostic::error(
+                        expr.span.clone(),
+                        "cannot use 'or <fallback>' on a 'can fail' function that returns void",
+                    ));
+                    return Type::Void;
+                }
+                if !is_assignable(&lt, &rt) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            right.span.clone(),
+                            format!(
+                                "fallback value type mismatch: expected {}, got {}",
+                                lt.display_name(),
+                                rt.display_name()
+                            ),
+                        )
+                        .with_hint(format!(
+                            "Provide a fallback value compatible with {}.",
+                            lt.display_name()
+                        )),
+                    );
+                }
+                lt
             }
             ExprKind::Binary { op, left, right } => {
                 let lt = self.check_expr(left);
@@ -359,6 +575,7 @@ impl Checker {
                 target.clone()
             }
             ExprKind::Ask(prompt) => {
+                self.require_effect(Effect::Io, &expr.span, "read input with 'ask'");
                 let pt = self.check_expr(prompt);
                 if pt != Type::Str {
                     self.diags.push(Diagnostic::error(
@@ -368,27 +585,31 @@ impl Checker {
                 }
                 Type::Str
             }
-            ExprKind::AddressOf(target) => match &target.kind {
-                ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::ValueAt(_) => {
-                    let inner = self.check_expr(target);
-                    if inner == Type::Mem {
+            ExprKind::AddressOf(target) => {
+                self.require_effect(Effect::Memory, &expr.span, "take 'address of'");
+                match &target.kind {
+                    ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::ValueAt(_) => {
+                        let inner = self.check_expr(target);
+                        if inner == Type::Mem {
+                            Type::RawPtr
+                        } else {
+                            Type::Ptr(Box::new(inner))
+                        }
+                    }
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                target.span.clone(),
+                                "cannot take 'address of' a temporary value",
+                            )
+                            .with_hint("Store the value in a variable first, then write: address of my_var"),
+                        );
                         Type::RawPtr
-                    } else {
-                        Type::Ptr(Box::new(inner))
                     }
                 }
-                _ => {
-                    self.diags.push(
-                        Diagnostic::error(
-                            target.span.clone(),
-                            "cannot take 'address of' a temporary value",
-                        )
-                        .with_hint("Store the value in a variable first, then write: address of my_var"),
-                    );
-                    Type::RawPtr
-                }
-            },
+            }
             ExprKind::ValueAt(ptr_expr) => {
+                self.require_effect(Effect::Memory, &expr.span, "read 'value at'");
                 let pt = self.check_expr(ptr_expr);
                 match pt {
                     Type::Ptr(inner) => *inner,
@@ -573,6 +794,22 @@ impl Checker {
 
                 // 3. User-defined or external C function
                 if let Some(sig) = self.fns.get(callee).cloned() {
+                    for eff in &sig.effects {
+                        self.require_effect(
+                            *eff,
+                            &expr.span,
+                            &format!("call '{callee}'"),
+                        );
+                    }
+                    if sig.can_fail && !allow_fallible {
+                        self.diags.push(
+                            Diagnostic::error(
+                                expr.span.clone(),
+                                format!("call to '{callee}' can fail and must be handled"),
+                            )
+                            .with_hint("Handle this with 'or <default>' or propagate it with 'try'."),
+                        );
+                    }
                     if args.len() != sig.params.len() {
                         self.diags.push(Diagnostic::error(
                             expr.span.clone(),
@@ -627,6 +864,16 @@ impl Checker {
         args: &[crate::ast::NamedArg],
         span: &Span,
     ) -> Type {
+        match builtin {
+            BuiltinKind::WriteFile
+            | BuiltinKind::AppendFile
+            | BuiltinKind::ReadFile
+            | BuiltinKind::FileExists => {
+                self.require_effect(Effect::Files, span, &format!("call '{name}'"));
+            }
+            _ => {}
+        }
+
         let mut arg_types = Vec::new();
         for a in args {
             arg_types.push(self.check_expr(&a.value));
@@ -785,10 +1032,15 @@ impl Checker {
 
     fn check_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::Use(_) | StmtKind::Link(_) | StmtKind::External { .. } | StmtKind::Group { .. } | StmtKind::Fn { .. } => {}
+            StmtKind::Use(_)
+            | StmtKind::Link(_)
+            | StmtKind::External { .. }
+            | StmtKind::Group { .. }
+            | StmtKind::Fn { .. }
+            | StmtKind::Test { .. }
+            | StmtKind::Fuzz { .. } => {}
             StmtKind::Let { name, is_const, annotation, value } => {
-                if *is_const && !self.in_fn && self.consts.contains_key(name) {
-                    // Already registered in pass 1; just validate value.
+                if *is_const && !self.in_fn && !self.in_verify && self.consts.contains_key(name) {
                     let vt = self.check_expr(value);
                     let target = annotation.clone().unwrap_or_else(|| vt.clone());
                     if !is_assignable(&target, &vt) {
@@ -803,6 +1055,7 @@ impl Checker {
                     }
                     return;
                 }
+                let is_local_ptr = self.expr_is_local_ptr(value);
                 let vt = self.check_expr(value);
                 if let Some(ann) = annotation {
                     self.validate_type_exists(ann, &stmt.span);
@@ -816,12 +1069,13 @@ impl Checker {
                             ),
                         ));
                     }
-                    self.define_var(name.clone(), ann.clone(), *is_const);
+                    self.define_var(name.clone(), ann.clone(), *is_const, is_local_ptr);
                 } else {
-                    self.define_var(name.clone(), vt, *is_const);
+                    self.define_var(name.clone(), vt, *is_const, is_local_ptr);
                 }
             }
             StmtKind::Assign { target, op, value } => {
+                let is_local_ptr = self.expr_is_local_ptr(value);
                 let rv = self.check_expr(value);
                 match target {
                     AssignTarget::Ident(name) => {
@@ -837,6 +1091,7 @@ impl Checker {
                                 return;
                             }
                             if !matches!(op, AssignOp::Assign) {
+                                self.check_not_moved(name, &stmt.span);
                                 if !existing.ty.is_numeric() || !rv.is_numeric() {
                                     self.diags.push(Diagnostic::error(
                                         stmt.span.clone(),
@@ -848,18 +1103,25 @@ impl Checker {
                                         ),
                                     ));
                                 }
-                            } else if !is_assignable(&existing.ty, &rv) {
-                                self.diags.push(Diagnostic::error(
-                                    stmt.span.clone(),
-                                    format!(
-                                        "cannot reassign '{name}' ({}) with {}",
-                                        existing.ty.display_name(),
-                                        rv.display_name()
-                                    ),
-                                ));
+                            } else {
+                                if !is_assignable(&existing.ty, &rv) {
+                                    self.diags.push(Diagnostic::error(
+                                        stmt.span.clone(),
+                                        format!(
+                                            "cannot reassign '{name}' ({}) with {}",
+                                            existing.ty.display_name(),
+                                            rv.display_name()
+                                        ),
+                                    ));
+                                }
+                                // Full reassignment restores ownership.
+                                if let Some(slot) = self.lookup_var_mut(name) {
+                                    slot.moved_at = None;
+                                    slot.from_local_ptr = is_local_ptr;
+                                }
                             }
                         } else if matches!(op, AssignOp::Assign) {
-                            self.define_var(name.clone(), rv, false);
+                            self.define_var(name.clone(), rv, false, is_local_ptr);
                         } else {
                             let names = self.all_var_names();
                             let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
@@ -957,6 +1219,7 @@ impl Checker {
                         }
                     }
                     AssignTarget::ValueAt(ptr_expr) => {
+                        self.require_effect(Effect::Memory, &stmt.span, "write 'value at'");
                         let pt = self.check_expr(ptr_expr);
                         let inner = match pt {
                             Type::Ptr(e) => *e,
@@ -988,7 +1251,44 @@ impl Checker {
                 }
             }
             StmtKind::Say(expr) => {
+                self.require_effect(Effect::Io, &stmt.span, "print with 'say'");
                 self.check_expr(expr);
+            }
+            StmtKind::Fail(msg_expr) => {
+                if !self.in_can_fail {
+                    self.diags.push(
+                        Diagnostic::error(
+                            stmt.span.clone(),
+                            "'fail' can only be used inside a 'can fail' function",
+                        )
+                        .with_hint("Add 'can fail' to the function header."),
+                    );
+                }
+                let mt = self.check_expr(msg_expr);
+                if mt != Type::Str {
+                    self.diags.push(Diagnostic::error(
+                        msg_expr.span.clone(),
+                        format!("'fail' message must be str, got {}", mt.display_name()),
+                    ));
+                }
+            }
+            StmtKind::Expect(cond) => {
+                if !self.in_verify {
+                    self.diags.push(
+                        Diagnostic::error(
+                            stmt.span.clone(),
+                            "'expect' can only be used inside a 'test' or 'fuzz' block",
+                        )
+                        .with_hint("Move this check into a test \"name\": or fuzz \"name\" with ...: block."),
+                    );
+                }
+                let ct = self.check_expr(cond);
+                if ct != Type::Bool {
+                    self.diags.push(Diagnostic::error(
+                        cond.span.clone(),
+                        format!("'expect' requires a bool expression, got {}", ct.display_name()),
+                    ));
+                }
             }
             StmtKind::Give(opt) => {
                 if !self.in_fn {
@@ -1007,6 +1307,15 @@ impl Checker {
                     }
                     Some(e) => {
                         let got = self.check_expr(e);
+                        if self.in_fn && self.expr_is_local_ptr(e) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    e.span.clone(),
+                                    "cannot return pointer to local memory",
+                                )
+                                .with_hint("Local variables and 'memory' blocks are destroyed when the function exits."),
+                            );
+                        }
                         if self.current_ret == Type::Void {
                             self.diags.push(Diagnostic::error(
                                 stmt.span.clone(),
@@ -1114,20 +1423,20 @@ impl Checker {
                                 "repeat range bounds must be integers",
                             ));
                         }
-                        self.define_var(var.clone(), Type::Int64, false);
+                        self.define_var(var.clone(), Type::Int64, false, false);
                     }
                     RepeatKind::In { var, iterable } => {
                         let it = self.check_expr(iterable);
                         match it {
                             Type::List(elem) => {
-                                self.define_var(var.clone(), *elem, false);
+                                self.define_var(var.clone(), *elem, false, false);
                             }
                             other => {
                                 self.diags.push(Diagnostic::error(
                                     iterable.span.clone(),
                                     format!("repeat ... in requires a list, got {}", other.display_name()),
                                 ));
-                                self.define_var(var.clone(), Type::Int64, false);
+                                self.define_var(var.clone(), Type::Int64, false, false);
                             }
                         }
                     }
@@ -1140,6 +1449,7 @@ impl Checker {
                 self.pop_scope();
             }
             StmtKind::Memory { size, name, body } => {
+                self.require_effect(Effect::Memory, &stmt.span, "allocate a 'memory' block");
                 let st = self.check_expr(size);
                 if !st.is_int() {
                     self.diags.push(Diagnostic::error(
@@ -1148,7 +1458,7 @@ impl Checker {
                     ));
                 }
                 self.push_scope();
-                self.define_var(name.clone(), Type::Mem, false);
+                self.define_var(name.clone(), Type::Mem, false, true);
                 for s in body {
                     self.check_stmt(s);
                 }
@@ -1164,18 +1474,20 @@ impl Checker {
 pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
     let mut c = Checker::new();
 
-    // Pass 1: register all groups, functions, external declarations, and top-level constants.
+    // Pass 1: register groups, functions, externals, and top-level constants.
     for stmt in &program.statements {
         match &stmt.kind {
             StmtKind::Group { name, fields } => {
                 c.groups.insert(name.clone(), fields.clone());
             }
-            StmtKind::Fn { name, params, return_type, .. } => {
+            StmtKind::Fn { name, params, return_type, effects, can_fail, .. } => {
                 c.fns.insert(
                     name.clone(),
                     FnSig {
                         params: params.iter().map(|p| p.ty.clone()).collect(),
                         return_type: return_type.clone(),
+                        effects: effects.clone(),
+                        can_fail: *can_fail,
                     },
                 );
             }
@@ -1185,6 +1497,8 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
                     FnSig {
                         params: params.iter().map(|p| p.ty.clone()).collect(),
                         return_type: return_type.clone(),
+                        effects: vec![Effect::Ffi],
+                        can_fail: false,
                     },
                 );
             }
@@ -1196,7 +1510,7 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
         }
     }
 
-    // Validate group field types now that all group names are known.
+    // Validate group field types.
     let all_groups: Vec<(String, Vec<GroupField>)> =
         c.groups.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     for (_, fields) in all_groups {
@@ -1205,7 +1519,7 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
         }
     }
 
-    // Pass 2: check all function bodies and validate external signatures.
+    // Pass 2: check functions (pure by default, restricted to declared `needs` effects).
     for stmt in &program.statements {
         match &stmt.kind {
             StmtKind::External { params, return_type, .. } => {
@@ -1214,17 +1528,21 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
                 }
                 c.validate_type_exists(return_type, &stmt.span);
             }
-            StmtKind::Fn { params, return_type, body, .. } => {
+            StmtKind::Fn { name, params, return_type, effects, can_fail, body } => {
                 for p in params {
                     c.validate_type_exists(&p.ty, &p.span);
                 }
                 c.validate_type_exists(return_type, &stmt.span);
                 c.in_fn = true;
+                c.in_verify = false;
+                c.in_can_fail = *can_fail;
+                c.current_fn_name = name.clone();
                 c.current_ret = return_type.clone();
+                c.allowed_effects = effects.iter().copied().collect();
                 c.loop_depth = 0;
                 c.scopes = vec![HashMap::new()];
                 for p in params {
-                    c.define_var(p.name.clone(), p.ty.clone(), false);
+                    c.define_var(p.name.clone(), p.ty.clone(), false, false);
                 }
                 for s in body {
                     c.check_stmt(s);
@@ -1234,9 +1552,13 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
         }
     }
 
-    // Pass 3: check all top-level statements in main scope.
+    // Pass 3: check top-level statements (all effects + `try` allowed).
     c.in_fn = false;
+    c.in_verify = false;
+    c.in_can_fail = false;
+    c.current_fn_name.clear();
     c.current_ret = Type::Void;
+    c.allowed_effects = all_effects();
     c.loop_depth = 0;
     c.scopes = vec![HashMap::new()];
     for stmt in &program.statements {
@@ -1247,8 +1569,58 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
                 | StmtKind::External { .. }
                 | StmtKind::Link(_)
                 | StmtKind::Use(_)
+                | StmtKind::Test { .. }
+                | StmtKind::Fuzz { .. }
         ) {
             c.check_stmt(stmt);
+        }
+    }
+
+    // Pass 4: check built-in `test` and `fuzz` blocks (all effects + `try` + `expect` allowed).
+    for stmt in &program.statements {
+        match &stmt.kind {
+            StmtKind::Test { body, .. } => {
+                c.in_fn = false;
+                c.in_verify = true;
+                c.in_can_fail = false;
+                c.current_fn_name.clear();
+                c.current_ret = Type::Void;
+                c.allowed_effects = all_effects();
+                c.loop_depth = 0;
+                c.scopes = vec![HashMap::new()];
+                for s in body {
+                    c.check_stmt(s);
+                }
+            }
+            StmtKind::Fuzz { params, body, .. } => {
+                c.in_fn = false;
+                c.in_verify = true;
+                c.in_can_fail = false;
+                c.current_fn_name.clear();
+                c.current_ret = Type::Void;
+                c.allowed_effects = all_effects();
+                c.loop_depth = 0;
+                c.scopes = vec![HashMap::new()];
+                for p in params {
+                    if !matches!(
+                        p.ty,
+                        Type::Int64 | Type::Int32 | Type::UInt8 | Type::Float64 | Type::Bool
+                    ) {
+                        c.diags.push(
+                            Diagnostic::error(
+                                p.span.clone(),
+                                format!("unsupported fuzz parameter type '{}'", p.ty.display_name()),
+                            )
+                            .with_hint("Use int64, int32, uint8, float64, or bool for fuzz parameters."),
+                        );
+                    }
+                    c.define_var(p.name.clone(), p.ty.clone(), false, false);
+                }
+                for s in body {
+                    c.check_stmt(s);
+                }
+            }
+            _ => {}
         }
     }
 

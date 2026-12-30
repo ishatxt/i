@@ -232,12 +232,148 @@ pub fn print_clang_missing_error() {
     eprintln!("    {} winget install LLVM.LLVM", paint(DIM, "Windows:      "));
 }
 
+pub fn print_wasm_missing_hint(stderr: &str) {
+    print_error(
+        &format!("Could not link WebAssembly module:\n{}", stderr.trim()),
+        None,
+    );
+    eprintln!(
+        "  {} {}",
+        paint(CYAN_BOLD, "hint:"),
+        paint(CYAN, "WebAssembly builds require clang with the wasm32 target and lld (wasm-ld):")
+    );
+    eprintln!("    {} sudo apt install clang lld", paint(DIM, "Ubuntu/Debian:"));
+    eprintln!("    {} brew install llvm lld", paint(DIM, "macOS:        "));
+    eprintln!("    {} winget install LLVM.LLVM", paint(DIM, "Windows:      "));
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn render_diagnostics_json(ok: bool, cached: bool, diags: &[Diagnostic]) -> String {
+    let mut items = Vec::with_capacity(diags.len());
+    for d in diags {
+        let hint = d
+            .hint
+            .clone()
+            .unwrap_or_else(|| suggest_hint(&d.message));
+        items.push(format!(
+            "{{\"severity\":\"error\",\"file\":\"{}\",\"line\":{},\"column\":{},\"message\":\"{}\",\"hint\":\"{}\"}}",
+            json_escape(&d.span.file),
+            d.span.line.max(1),
+            d.span.col.max(1),
+            json_escape(&d.message),
+            json_escape(&hint),
+        ));
+    }
+    format!(
+        "{{\"ok\": {}, \"cached\": {}, \"diagnostics\": [{}]}}\n",
+        if ok { "true" } else { "false" },
+        if cached { "true" } else { "false" },
+        items.join(", ")
+    )
+}
+
 pub fn print_success(message: &str) {
     println!("{} {}", paint(GREEN_BOLD, "ok:"), message);
 }
 
 pub fn print_version(version: &str) {
     println!("I Programming Language v{version}");
+}
+
+pub fn print_prompt() {
+    print!(
+        "{}",
+        r#"# I Programming Language v2.0.0 — Compact AI/LLM Specification
+
+## Core Syntax Rules
+- File extension: `.i`. Indentation-based (4 spaces), `#` comments, no semicolons, no curly braces.
+- Numbers: `42`, `1_000_000`, `0xFF`, `0b1010`, `3.14`.
+- Strings: `"Hello, {name}!"` with escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\{`, `\}`.
+- Types: `int8`, `int16`, `int32`, `int64`, `uint8`, `uint32`, `uint64`, `float32`, `float64`, `bool`, `str`, `void`, `ptr`, `ptr of T`.
+- Variables & constants: `x = 10`, `score: int32 = 0`, `const MAX_HP = 100`.
+- Casts & size: `x as float64`, `sizeof(int64)`.
+- Control flow: `if cond:`, `else if cond:`, `else:`, `while cond:`, `repeat 5 times:`, `repeat i from 1 to 10:`, `repeat item in list:`, `break`, `continue`.
+- Operators: `+ - * / %`, `== != < <= > >=`, short-circuit `and` / `or`, `not`, `= += -= *= /=`.
+
+## Functions & Pure-by-Default Effects (`needs`)
+- Functions use `to` and return with `give`:
+  ```
+  to add(a: int64, b: int64) -> int64:
+      give a + b
+  ```
+- Functions are PURE by default. Declare side effects with `needs`:
+  - `io`: `say`, `ask`
+  - `files`: `write_file`, `append_file`, `read_file`, `file_exists`
+  - `memory`: `memory N bytes as buf:`, `address of`, `value at`
+  - `ffi`: calling `external to` C functions
+  Example: `to save(path: str, n: int64) needs files, io:`
+- Effect propagation: calling a function with effect `E` requires the caller to also declare `needs E`.
+- Top-level `main`, `test`, and `fuzz` blocks allow all effects implicitly.
+
+## Checked Errors (`can fail`, `fail`, `try`, `or`)
+```
+to divide(a: int64, b: int64) -> int64 can fail:
+    if b == 0:
+        fail "cannot divide by zero"
+    give a / b
+
+safe = divide(10, 0) or 0          # fallback (short-circuits)
+to calc(x: int64) -> int64 can fail:
+    v = try divide(100, x)          # propagate error
+    give v + 1
+ans = try calc(5)                   # top-level try prints runtime error & exits 1
+```
+- Calling a `can fail` function without `try` or `or` is a compile error.
+
+## Lifetime-Free Ownership (`move`) & Escape Guard
+- `owned = move nums` transfers ownership of `list`, `memory`, or `group` values.
+- Using a moved variable is a compile error citing the move line; reassigning restores ownership.
+- Returning a pointer to a local variable or `memory` block (`give address of local`) is rejected.
+
+## Data, Memory, Pointers, Imports & FFI
+- Lists: `nums = [10, 20]`, `nums.add(30)`, `last = nums.pop()`, `nums[0]`, `nums.len`.
+- Groups (structs): `group Player:` with indented `field: type`, construct with named args `Player(name: "Alex", hp: 100)`.
+- Scoped memory: `memory 1024 bytes as box:` (auto-freed on normal exit, `break`, `continue`, and `give`).
+- Pointers: `p: ptr of int64 = address of score`, `value at p`, `value at p = 99`, `p[0]`, `null`.
+- Imports & FFI: `use "math_utils.i"`, `link "m"`, `external to sqrt(x: float64) -> float64`.
+
+## Built-in Verification
+```
+test "addition works":
+    expect add(2, 3) == 5
+
+fuzz "adding zero is identity" with x: int64:
+    expect add(x, 0) == x
+```
+- Fuzz param types: `int64`, `int32`, `uint8`, `float64`, `bool`.
+
+## CLI Commands
+- `i new <name>` — create starter project
+- `i run <file.i>` — compile (`clang -O3`) and execute (ignores `test`/`fuzz`)
+- `i build <file.i> [-o <out>] [--debug] [--wasm]` — build native binary or WebAssembly
+- `i test <file.i> [--no-cache]` — run all `test` blocks (cached in `.i-cache/`)
+- `i fuzz <file.i> [--runs N]` — fuzz all `fuzz` blocks (default N=200)
+- `i check <file.i> [--json] [--no-cache]` — check types/effects/errors/moves (JSON for agents)
+- `i ir <file.i>` | `i ast <file.i>` | `i fmt <file.i>` | `i prompt` | `i --version`
+"#
+    );
 }
 
 pub fn print_help(version: &str) {
@@ -248,21 +384,24 @@ pub fn print_help(version: &str) {
     );
     println!(
         "{}",
-        paint(DIM, "Plain-English syntax compiled to native speed via LLVM.")
+        paint(DIM, "Plain-English syntax. Native LLVM speed. Built for the AI era.")
     );
     println!();
     println!("{}", paint(BOLD, "Commands:"));
-    println!("  {}  Create a new starter project folder", paint(CYAN_BOLD, "i new <name>                       "));
-    println!("  {}  Compile with clang -O3 and execute", paint(CYAN_BOLD, "i run <file.i>                     "));
-    println!("  {}  Build a native executable", paint(CYAN_BOLD, "i build <file.i> [-o <out>] [--debug]"));
-    println!("  {}  Print generated LLVM IR to stdout", paint(CYAN_BOLD, "i ir <file.i>                      "));
-    println!("  {}  Pretty-print parsed AST to stdout", paint(CYAN_BOLD, "i ast <file.i>                     "));
-    println!("  {}  Check syntax and types only", paint(CYAN_BOLD, "i check <file.i>                   "));
-    println!("  {}  Format source with 4-space indent", paint(CYAN_BOLD, "i fmt <file.i>                     "));
+    println!("  {}  Create a new starter project folder", paint(CYAN_BOLD, "i new <name>                                "));
+    println!("  {}  Compile with clang -O3 and execute", paint(CYAN_BOLD, "i run <file.i>                              "));
+    println!("  {}  Build native binary or WebAssembly", paint(CYAN_BOLD, "i build <file.i> [-o <out>] [--debug|--wasm]"));
+    println!("  {}  Run built-in test blocks", paint(CYAN_BOLD, "i test <file.i> [--no-cache]                "));
+    println!("  {}  Run built-in fuzz blocks (default 200)", paint(CYAN_BOLD, "i fuzz <file.i> [--runs N]                  "));
+    println!("  {}  Check syntax, types, effects & ownership", paint(CYAN_BOLD, "i check <file.i> [--json] [--no-cache]      "));
+    println!("  {}  Print generated LLVM IR to stdout", paint(CYAN_BOLD, "i ir <file.i>                               "));
+    println!("  {}  Pretty-print parsed AST to stdout", paint(CYAN_BOLD, "i ast <file.i>                              "));
+    println!("  {}  Format source with 4-space indent", paint(CYAN_BOLD, "i fmt <file.i>                              "));
+    println!("  {}  Print 1-page AI/LLM language spec", paint(CYAN_BOLD, "i prompt                                    "));
     println!();
     println!("{}", paint(BOLD, "Options:"));
-    println!("  {}  Print compiler version", paint(CYAN_BOLD, "i --version, -V                    "));
-    println!("  {}  Show this help message", paint(CYAN_BOLD, "i --help, -h                       "));
+    println!("  {}  Print compiler version", paint(CYAN_BOLD, "i --version, -V                             "));
+    println!("  {}  Show this help message", paint(CYAN_BOLD, "i --help, -h                                "));
     println!();
     println!(
         "{} Set NO_COLOR=1 to disable ANSI color output.",

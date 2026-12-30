@@ -163,8 +163,44 @@ impl Type {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Effect {
+    Io,
+    Files,
+    Memory,
+    Ffi,
+}
+
+impl Effect {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "io" => Some(Self::Io),
+            "files" => Some(Self::Files),
+            "memory" => Some(Self::Memory),
+            "ffi" => Some(Self::Ffi),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Io => "io",
+            Self::Files => "files",
+            Self::Memory => "memory",
+            Self::Ffi => "ffi",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Param {
+    pub name: String,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FuzzParam {
     pub name: String,
     pub ty: Type,
     pub span: Span,
@@ -255,6 +291,8 @@ pub enum ExprKind {
     AddressOf(Box<Expr>),
     ValueAt(Box<Expr>),
     Ask(Box<Expr>),
+    Try(Box<Expr>),
+    Move(String),
     Call { callee: String, args: Vec<NamedArg> },
     Index { target: Box<Expr>, index: Box<Expr> },
     Field { target: Box<Expr>, field: String },
@@ -318,6 +356,8 @@ pub enum StmtKind {
     },
     Say(Expr),
     Give(Option<Expr>),
+    Fail(Expr),
+    Expect(Expr),
     If {
         condition: Expr,
         then_body: Vec<Stmt>,
@@ -338,6 +378,17 @@ pub enum StmtKind {
         name: String,
         params: Vec<Param>,
         return_type: Type,
+        effects: Vec<Effect>,
+        can_fail: bool,
+        body: Vec<Stmt>,
+    },
+    Test {
+        name: String,
+        body: Vec<Stmt>,
+    },
+    Fuzz {
+        name: String,
+        params: Vec<FuzzParam>,
         body: Vec<Stmt>,
     },
     Group {

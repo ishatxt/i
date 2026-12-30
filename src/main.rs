@@ -1,4 +1,5 @@
 mod ast;
+mod cache;
 mod cli;
 mod codegen;
 mod error;

@@ -1,8 +1,8 @@
-# Welcome to I v1.0.0
+# Welcome to I v2.0.0
 name = "Alex"
 score: int32 = 42
 
-to greet(person: str, pts: int32):
+to greet(person: str, pts: int32) needs io:
     say "Hello, {person}! Score: {pts}"
 
 greet(name, score)

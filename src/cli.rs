@@ -3,19 +3,23 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use crate::{codegen, error, formatter, resolver, typecheck};
+use std::time::Instant;
+use crate::{ast, cache, codegen, error, formatter, resolver, typecheck};
 
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "2.0.0";
 
 pub enum CliCommand {
     Version,
     Help,
+    Prompt,
     New { name: String },
     Run { input: PathBuf },
-    Build { input: PathBuf, output: Option<PathBuf>, debug: bool },
+    Build { input: PathBuf, output: Option<PathBuf>, debug: bool, wasm: bool },
     Ir { input: PathBuf },
     Ast { input: PathBuf },
-    Check { input: PathBuf },
+    Check { input: PathBuf, json: bool, no_cache: bool },
+    Test { input: PathBuf, no_cache: bool },
+    Fuzz { input: PathBuf, runs: u64 },
     Fmt { input: PathBuf },
 }
 
@@ -26,6 +30,7 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
     match args[1].as_str() {
         "--version" | "-V" | "version" => Ok(CliCommand::Version),
         "--help" | "-h" | "help" => Ok(CliCommand::Help),
+        "prompt" => Ok(CliCommand::Prompt),
         "new" => {
             let name = args
                 .get(2)
@@ -51,10 +56,89 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             Ok(CliCommand::Ast { input: PathBuf::from(input) })
         }
         "check" => {
-            let input = args
-                .get(2)
-                .ok_or_else(|| "Missing input .i file for 'i check'. Run: i check <file.i>".to_string())?;
-            Ok(CliCommand::Check { input: PathBuf::from(input) })
+            let mut input: Option<PathBuf> = None;
+            let mut json = false;
+            let mut no_cache = false;
+            for arg in &args[2..] {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    "--no-cache" => no_cache = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unrecognized option '{other}' for 'i check'."));
+                    }
+                    other => {
+                        if input.is_none() {
+                            input = Some(PathBuf::from(other));
+                        } else {
+                            return Err(format!("Unexpected extra argument '{other}' for 'i check'."));
+                        }
+                    }
+                }
+            }
+            let input = input.ok_or_else(|| {
+                "Missing input .i file for 'i check'. Run: i check <file.i> [--json] [--no-cache]".to_string()
+            })?;
+            Ok(CliCommand::Check { input, json, no_cache })
+        }
+        "test" => {
+            let mut input: Option<PathBuf> = None;
+            let mut no_cache = false;
+            for arg in &args[2..] {
+                match arg.as_str() {
+                    "--no-cache" => no_cache = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unrecognized option '{other}' for 'i test'."));
+                    }
+                    other => {
+                        if input.is_none() {
+                            input = Some(PathBuf::from(other));
+                        } else {
+                            return Err(format!("Unexpected extra argument '{other}' for 'i test'."));
+                        }
+                    }
+                }
+            }
+            let input = input.ok_or_else(|| {
+                "Missing input .i file for 'i test'. Run: i test <file.i> [--no-cache]".to_string()
+            })?;
+            Ok(CliCommand::Test { input, no_cache })
+        }
+        "fuzz" => {
+            let mut input: Option<PathBuf> = None;
+            let mut runs: u64 = 200;
+            let mut idx = 2usize;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--runs" => {
+                        let raw = args
+                            .get(idx + 1)
+                            .ok_or_else(|| "Missing count after '--runs'.".to_string())?;
+                        let parsed = raw
+                            .parse::<u64>()
+                            .map_err(|_| format!("Invalid run count '{raw}' for '--runs'."))?;
+                        if parsed == 0 {
+                            return Err("Run count for '--runs' must be at least 1.".to_string());
+                        }
+                        runs = parsed;
+                        idx += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unrecognized option '{other}' for 'i fuzz'."));
+                    }
+                    other => {
+                        if input.is_none() {
+                            input = Some(PathBuf::from(other));
+                        } else {
+                            return Err(format!("Unexpected extra argument '{other}' for 'i fuzz'."));
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+            let input = input.ok_or_else(|| {
+                "Missing input .i file for 'i fuzz'. Run: i fuzz <file.i> [--runs N]".to_string()
+            })?;
+            Ok(CliCommand::Fuzz { input, runs })
         }
         "fmt" => {
             let input = args
@@ -63,12 +147,11 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             Ok(CliCommand::Fmt { input: PathBuf::from(input) })
         }
         "build" => {
-            let input = args
-                .get(2)
-                .ok_or_else(|| "Missing input .i file for 'i build'. Run: i build <file.i>".to_string())?;
+            let mut input: Option<PathBuf> = None;
             let mut output: Option<PathBuf> = None;
             let mut debug = false;
-            let mut idx = 3usize;
+            let mut wasm = false;
+            let mut idx = 2usize;
             while idx < args.len() {
                 match args[idx].as_str() {
                     "-o" => {
@@ -82,15 +165,31 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
                         debug = true;
                         idx += 1;
                     }
-                    other => {
+                    "--wasm" => {
+                        wasm = true;
+                        idx += 1;
+                    }
+                    other if other.starts_with('-') => {
                         return Err(format!("Unrecognized option '{other}' for 'i build'."));
+                    }
+                    other => {
+                        if input.is_none() {
+                            input = Some(PathBuf::from(other));
+                        } else {
+                            return Err(format!("Unexpected extra argument '{other}' for 'i build'."));
+                        }
+                        idx += 1;
                     }
                 }
             }
+            let input = input.ok_or_else(|| {
+                "Missing input .i file for 'i build'. Run: i build <file.i> [-o <out>] [--debug|--wasm]".to_string()
+            })?;
             Ok(CliCommand::Build {
-                input: PathBuf::from(input),
+                input,
                 output,
                 debug,
+                wasm,
             })
         }
         other => Err(format!(
@@ -145,6 +244,40 @@ fn invoke_clang(ll_path: &Path, bin_path: &Path, link_libs: &[String], debug: bo
             &format!("clang failed while compiling:\n{}", stderr.trim()),
             Some("Check any 'link \"lib\"' or 'external to' C declarations for typos."),
         );
+        return Err(());
+    }
+    Ok(())
+}
+
+fn invoke_clang_wasm(ll_path: &Path, wasm_path: &Path) -> Result<(), ()> {
+    let mut cmd = Command::new("clang");
+    cmd.arg("--target=wasm32")
+        .arg("-O3")
+        .arg("-nostdlib")
+        .arg("-Wl,--no-entry")
+        .arg("-Wl,--export-all")
+        .arg("-o")
+        .arg(wasm_path)
+        .arg(ll_path);
+
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            error::print_clang_missing_error();
+            return Err(());
+        }
+        Err(err) => {
+            error::print_error(
+                &format!("Could not start 'clang': {err}"),
+                Some("Make sure LLVM/clang with wasm32 support is installed in your PATH."),
+            );
+            return Err(());
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        error::print_wasm_missing_hint(&stderr);
         return Err(());
     }
     Ok(())
@@ -219,7 +352,10 @@ i check main.i\n\
     Ok(())
 }
 
-fn compile_unit(input: &Path) -> Result<(resolver::ResolvedUnit, String), ()> {
+fn compile_unit_with_mode(
+    input: &Path,
+    mode: codegen::CompileMode,
+) -> Result<(resolver::ResolvedUnit, String), ()> {
     let unit = match resolver::load_with_imports(input) {
         Ok(u) => u,
         Err((diags, sources)) => {
@@ -231,8 +367,12 @@ fn compile_unit(input: &Path) -> Result<(resolver::ResolvedUnit, String), ()> {
         error::print_diagnostics(&diags, &unit.sources);
         return Err(());
     }
-    let ir = codegen::emit_llvm_ir(&unit.program);
+    let ir = codegen::emit_llvm_ir_with_mode(&unit.program, mode);
     Ok((unit, ir))
+}
+
+fn compile_unit(input: &Path) -> Result<(resolver::ResolvedUnit, String), ()> {
+    compile_unit_with_mode(input, codegen::CompileMode::Normal)
 }
 
 pub fn execute(cmd: CliCommand) -> i32 {
@@ -245,23 +385,217 @@ pub fn execute(cmd: CliCommand) -> i32 {
             error::print_help(VERSION);
             0
         }
+        CliCommand::Prompt => {
+            error::print_prompt();
+            0
+        }
         CliCommand::New { name } => {
             if create_new_project(&name).is_ok() { 0 } else { 1 }
         }
-        CliCommand::Check { input } => match resolver::load_with_imports(&input) {
-            Ok(unit) => {
-                if let Err(diags) = typecheck::check(&unit.program) {
-                    error::print_diagnostics(&diags, &unit.sources);
+        CliCommand::Check { input, json, no_cache } => {
+            let start = Instant::now();
+            match resolver::load_with_imports(&input) {
+                Ok(unit) => {
+                    let hash = cache::compute_hash("check", VERSION, &unit.sources);
+                    if !no_cache && cache::has_valid_stamp(&hash) {
+                        if json {
+                            print!("{}", error::render_diagnostics_json(true, true, &[]));
+                        } else {
+                            let ms = start.elapsed().as_millis();
+                            error::print_success(&format!(
+                                "{} passed checks (cached in {}ms)",
+                                input.display(),
+                                ms
+                            ));
+                        }
+                        return 0;
+                    }
+                    if let Err(diags) = typecheck::check(&unit.program) {
+                        if json {
+                            print!("{}", error::render_diagnostics_json(false, false, &diags));
+                        } else {
+                            error::print_diagnostics(&diags, &unit.sources);
+                        }
+                        return 1;
+                    }
+                    cache::write_stamp(&hash);
+                    if json {
+                        print!("{}", error::render_diagnostics_json(true, false, &[]));
+                    } else {
+                        let ms = start.elapsed().as_millis();
+                        error::print_success(&format!(
+                            "{} passed syntax, type, effect, and ownership checks ({}ms)",
+                            input.display(),
+                            ms
+                        ));
+                    }
+                    0
+                }
+                Err((diags, sources)) => {
+                    if json {
+                        print!("{}", error::render_diagnostics_json(false, false, &diags));
+                    } else {
+                        error::print_diagnostics(&diags, &sources);
+                    }
+                    1
+                }
+            }
+        }
+        CliCommand::Test { input, no_cache } => {
+            let start = Instant::now();
+            let unit = match resolver::load_with_imports(&input) {
+                Ok(u) => u,
+                Err((diags, sources)) => {
+                    error::print_diagnostics(&diags, &sources);
                     return 1;
                 }
-                error::print_success(&format!("{} passed syntax and type checks", input.display()));
-                0
+            };
+            let hash = cache::compute_hash("test", VERSION, &unit.sources);
+            if !no_cache && cache::has_valid_stamp(&hash) {
+                let ms = start.elapsed().as_millis();
+                error::print_success(&format!(
+                    "{} tests passed (cached in {}ms)",
+                    input.display(),
+                    ms
+                ));
+                return 0;
             }
-            Err((diags, sources)) => {
-                error::print_diagnostics(&diags, &sources);
-                1
+            if let Err(diags) = typecheck::check(&unit.program) {
+                error::print_diagnostics(&diags, &unit.sources);
+                return 1;
             }
-        },
+            let has_tests = unit
+                .program
+                .statements
+                .iter()
+                .any(|s| matches!(s.kind, ast::StmtKind::Test { .. }));
+            if !has_tests {
+                cache::write_stamp(&hash);
+                let ms = start.elapsed().as_millis();
+                error::print_success(&format!(
+                    "no test blocks in {} ({}ms)",
+                    input.display(),
+                    ms
+                ));
+                return 0;
+            }
+            let ir = codegen::emit_llvm_ir_with_mode(&unit.program, codegen::CompileMode::Test);
+            let stem = input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("out");
+            let pid = process::id();
+            let tmp_dir = env::temp_dir();
+            let ll_path = tmp_dir.join(format!("i_test_{stem}_{pid}.ll"));
+            let bin_path = exe_path_for(tmp_dir.join(format!("i_test_{stem}_{pid}")));
+
+            if let Err(err) = fs::write(&ll_path, &ir) {
+                error::print_error(
+                    &format!("Could not write temporary IR file '{}': {err}", ll_path.display()),
+                    Some("Check that your system temp directory is writable."),
+                );
+                return 1;
+            }
+            if invoke_clang(&ll_path, &bin_path, &unit.link_libs, false).is_err() {
+                let _ = fs::remove_file(&ll_path);
+                let _ = fs::remove_file(&bin_path);
+                return 1;
+            }
+            let status = Command::new(&bin_path).status();
+            let _ = fs::remove_file(&ll_path);
+            let _ = fs::remove_file(&bin_path);
+            let code = match status {
+                Ok(s) => s.code().unwrap_or(1),
+                Err(err) => {
+                    error::print_error(
+                        &format!("Could not run compiled test binary '{}': {err}", bin_path.display()),
+                        Some("Check OS permissions or antivirus settings for temp executables."),
+                    );
+                    1
+                }
+            };
+            let ms = start.elapsed().as_millis();
+            if code == 0 {
+                cache::write_stamp(&hash);
+                error::print_success(&format!("{} tests passed ({}ms)", input.display(), ms));
+            }
+            code
+        }
+        CliCommand::Fuzz { input, runs } => {
+            let start = Instant::now();
+            let unit = match resolver::load_with_imports(&input) {
+                Ok(u) => u,
+                Err((diags, sources)) => {
+                    error::print_diagnostics(&diags, &sources);
+                    return 1;
+                }
+            };
+            if let Err(diags) = typecheck::check(&unit.program) {
+                error::print_diagnostics(&diags, &unit.sources);
+                return 1;
+            }
+            let has_fuzz = unit
+                .program
+                .statements
+                .iter()
+                .any(|s| matches!(s.kind, ast::StmtKind::Fuzz { .. }));
+            if !has_fuzz {
+                let ms = start.elapsed().as_millis();
+                error::print_success(&format!(
+                    "no fuzz blocks in {} ({}ms)",
+                    input.display(),
+                    ms
+                ));
+                return 0;
+            }
+            let ir = codegen::emit_llvm_ir_with_mode(
+                &unit.program,
+                codegen::CompileMode::Fuzz { runs },
+            );
+            let stem = input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("out");
+            let pid = process::id();
+            let tmp_dir = env::temp_dir();
+            let ll_path = tmp_dir.join(format!("i_fuzz_{stem}_{pid}.ll"));
+            let bin_path = exe_path_for(tmp_dir.join(format!("i_fuzz_{stem}_{pid}")));
+
+            if let Err(err) = fs::write(&ll_path, &ir) {
+                error::print_error(
+                    &format!("Could not write temporary IR file '{}': {err}", ll_path.display()),
+                    Some("Check that your system temp directory is writable."),
+                );
+                return 1;
+            }
+            if invoke_clang(&ll_path, &bin_path, &unit.link_libs, false).is_err() {
+                let _ = fs::remove_file(&ll_path);
+                let _ = fs::remove_file(&bin_path);
+                return 1;
+            }
+            let status = Command::new(&bin_path).status();
+            let _ = fs::remove_file(&ll_path);
+            let _ = fs::remove_file(&bin_path);
+            let code = match status {
+                Ok(s) => s.code().unwrap_or(1),
+                Err(err) => {
+                    error::print_error(
+                        &format!("Could not run compiled fuzz binary '{}': {err}", bin_path.display()),
+                        Some("Check OS permissions or antivirus settings for temp executables."),
+                    );
+                    1
+                }
+            };
+            let ms = start.elapsed().as_millis();
+            if code == 0 {
+                error::print_success(&format!(
+                    "{} fuzzing passed ({runs} runs each, {}ms)",
+                    input.display(),
+                    ms
+                ));
+            }
+            code
+        }
         CliCommand::Ast { input } => match resolver::load_with_imports(&input) {
             Ok(unit) => {
                 println!("{:#?}", unit.program);
@@ -302,8 +636,13 @@ pub fn execute(cmd: CliCommand) -> i32 {
             error::print_success(&format!("formatted {}", input.display()));
             0
         }
-        CliCommand::Build { input, output, debug } => {
-            let (unit, ir) = match compile_unit(&input) {
+        CliCommand::Build { input, output, debug, wasm } => {
+            let mode = if wasm {
+                codegen::CompileMode::Wasm
+            } else {
+                codegen::CompileMode::Normal
+            };
+            let (unit, ir) = match compile_unit_with_mode(&input, mode) {
                 Ok(pair) => pair,
                 Err(()) => return 1,
             };
@@ -313,7 +652,11 @@ pub fn execute(cmd: CliCommand) -> i32 {
                 .unwrap_or("out");
             let pid = process::id();
             let ll_path = env::temp_dir().join(format!("i_build_{stem}_{pid}.ll"));
-            let bin_path = exe_path_for(output.unwrap_or_else(|| PathBuf::from(stem)));
+            let bin_path = if wasm {
+                output.unwrap_or_else(|| PathBuf::from(format!("{stem}.wasm")))
+            } else {
+                exe_path_for(output.unwrap_or_else(|| PathBuf::from(stem)))
+            };
 
             if let Err(err) = fs::write(&ll_path, &ir) {
                 error::print_error(
@@ -322,7 +665,11 @@ pub fn execute(cmd: CliCommand) -> i32 {
                 );
                 return 1;
             }
-            let res = invoke_clang(&ll_path, &bin_path, &unit.link_libs, debug);
+            let res = if wasm {
+                invoke_clang_wasm(&ll_path, &bin_path)
+            } else {
+                invoke_clang(&ll_path, &bin_path, &unit.link_libs, debug)
+            };
             let _ = fs::remove_file(&ll_path);
             if res.is_err() {
                 return 1;

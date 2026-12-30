@@ -25,6 +25,9 @@ mod codegen;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/formatter.rs"]
 mod formatter;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/cache.rs"]
+mod cache;
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -237,4 +240,214 @@ fn e2e_showcase_example() {
         stdout,
         "Mask: 255, Flags: 10\nint64 bytes: 8\nI v1.0.0 (len 8)\nDouble 42 = 84\nabs(-9) = 9, min = 3, max = 7\nsqrt(81) = 9\nNova: 100 HP\nFiltered sum: 40\nShort-circuit OK\nPointer updated counter: 77\nByte[0]: 90\n"
     );
+}
+
+#[test]
+fn v2_typed_effects_enforcement() {
+    // Missing `needs io`
+    let errs = check_source("to loud():\n    say \"hi\"\n").expect_err("missing io must fail");
+    assert!(errs.iter().any(|d| d.message.contains("effect 'io'")
+        && d.hint.as_deref().unwrap_or("").contains("needs io")));
+
+    // Missing `needs files`
+    let errs = check_source("to save():\n    write_file(\"a.txt\", \"hi\")\n")
+        .expect_err("missing files must fail");
+    assert!(errs.iter().any(|d| d.message.contains("effect 'files'")
+        && d.hint.as_deref().unwrap_or("").contains("needs files")));
+
+    // Missing `needs memory`
+    let errs = check_source("to buf_use():\n    memory 8 bytes as b:\n        b[0] = 1\n")
+        .expect_err("missing memory must fail");
+    assert!(errs.iter().any(|d| d.message.contains("effect 'memory'")
+        && d.hint.as_deref().unwrap_or("").contains("needs memory")));
+
+    // Missing `needs ffi`
+    let errs = check_source(
+        "external to strlen(s: str) -> int64\nto len_of(s: str) -> int64:\n    give strlen(s)\n",
+    )
+    .expect_err("missing ffi must fail");
+    assert!(errs.iter().any(|d| d.message.contains("effect 'ffi'")
+        && d.hint.as_deref().unwrap_or("").contains("needs ffi")));
+
+    // Effect propagation
+    let errs = check_source(
+        "to inner() needs io:\n    say \"hi\"\nto outer():\n    inner()\n",
+    )
+    .expect_err("propagation without needs io must fail");
+    assert!(errs.iter().any(|d| d.message.contains("effect 'io'")
+        && d.hint.as_deref().unwrap_or("").contains("needs io")));
+
+    // Passing when declared
+    check_source(
+        "to inner() needs io:\n    say \"hi\"\nto outer() needs io:\n    inner()\n",
+    )
+    .expect("declared effect propagation must pass");
+}
+
+#[test]
+fn v2_checked_errors_enforcement_and_ir() {
+    // Unhandled fallible call must error
+    let errs = check_source(
+        "to div(a: int64, b: int64) -> int64 can fail:\n    if b == 0:\n        fail \"zero\"\n    give a / b\nx = div(10, 2)\n",
+    )
+    .expect_err("unhandled can fail call must error");
+    assert!(errs.iter().any(|d| d.message.contains("can fail")));
+
+    // `fail` outside `can fail` must error
+    let errs = check_source("to bad() -> int64:\n    fail \"nope\"\n")
+        .expect_err("fail outside can fail must error");
+    assert!(errs.iter().any(|d| d.message.contains("can fail")));
+
+    // Valid fallible IR uses `{ i1, i64, ptr }` and opaque pointers only
+    let prog = check_source(
+        "to div(a: int64, b: int64) -> int64 can fail:\n    if b == 0:\n        fail \"zero\"\n    give a / b\nr = div(10, 0) or 42\n",
+    )
+    .expect("fallible with or fallback must pass");
+    let ir = codegen::emit_llvm_ir(&prog);
+    assert!(ir.contains("define { i1, i64, ptr } @div("));
+    assert!(!ir.contains("i8*"));
+    assert!(!ir.contains("i64*"));
+    assert!(!ir.contains("ptr*"));
+}
+
+#[test]
+fn v2_move_ownership_and_escape_guard() {
+    // Use after move
+    let errs = check_source("nums = [1, 2]\nowned = move nums\nsay nums.len\n")
+        .expect_err("use after move must error");
+    assert!(errs.iter().any(|d| d.message.contains("moved")
+        && d.hint.as_deref().unwrap_or("").contains("line 2")));
+
+    // Reassignment restores ownership
+    check_source("nums = [1, 2]\nowned = move nums\nnums = [3]\nsay nums.len\n")
+        .expect("reassignment must restore ownership");
+
+    // Returning pointer to local var must error
+    let errs = check_source(
+        "to bad() -> ptr of int64 needs memory:\n    x: int64 = 5\n    give address of x\n",
+    )
+    .expect_err("dangling address of local must error");
+    assert!(errs.iter().any(|d| d.message.contains("local") || d.message.contains("escape") || d.message.contains("dangling")));
+
+    // Returning pointer to local memory block must error
+    let errs = check_source(
+        "to bad() -> ptr needs memory:\n    memory 16 bytes as buf:\n        give buf\n",
+    )
+    .expect_err("dangling local memory block must error");
+    assert!(errs.iter().any(|d| d.message.contains("local") || d.message.contains("memory") || d.message.contains("dangling")));
+}
+
+#[test]
+fn v2_wasm_ir_and_prompt() {
+    let src = std::fs::read_to_string("examples/wasm_math.i").expect("read wasm_math.i");
+    let prog = check_source(&src).expect("wasm_math.i must check cleanly");
+    let ir = codegen::emit_llvm_ir_with_mode(&prog, codegen::CompileMode::Wasm);
+    assert!(ir.contains("target triple = \"wasm32-unknown-unknown\""));
+    assert!(!ir.contains("define i32 @main("));
+    assert!(ir.contains("define i64 @add("));
+
+    let out = Command::new(bin_path()).arg("prompt").output().expect("run i prompt");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("v2.0.0"));
+    assert!(text.contains("needs"));
+    assert!(text.contains("can fail"));
+    assert!(text.contains("move"));
+    assert!(text.contains("fuzz"));
+}
+
+#[test]
+fn v2_json_check_and_incremental_cache() {
+    let pid = std::process::id();
+    let ok_path = std::env::temp_dir().join(format!("i_v2_cache_ok_{pid}.i"));
+    let bad_path = std::env::temp_dir().join(format!("i_v2_cache_bad_{pid}.i"));
+    std::fs::write(&ok_path, "to dbl(x: int64) -> int64:\n    give x * 2\nsay dbl(21)\n")
+        .expect("write ok temp");
+    std::fs::write(&bad_path, "to loud():\n    say \"oops\"\n").expect("write bad temp");
+
+    // 1st run: uncached ok JSON
+    let out1 = Command::new(bin_path())
+        .args(["check", ok_path.to_str().expect("utf8"), "--json"])
+        .output()
+        .expect("run i check --json #1");
+    assert!(out1.status.success());
+    let s1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(s1.contains("\"ok\": true"), "got: {s1}");
+    assert!(s1.contains("\"cached\": false"), "got: {s1}");
+
+    // 2nd run: cache hit
+    let out2 = Command::new(bin_path())
+        .args(["check", ok_path.to_str().expect("utf8"), "--json"])
+        .output()
+        .expect("run i check --json #2");
+    assert!(out2.status.success());
+    let s2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(s2.contains("\"ok\": true"), "got: {s2}");
+    assert!(s2.contains("\"cached\": true"), "got: {s2}");
+
+    // Failing check produces structured JSON error
+    let out_err = Command::new(bin_path())
+        .args(["check", bad_path.to_str().expect("utf8"), "--json"])
+        .output()
+        .expect("run i check --json failing");
+    assert_eq!(out_err.status.code(), Some(1));
+    let se = String::from_utf8_lossy(&out_err.stdout);
+    assert!(se.contains("\"ok\": false"), "got: {se}");
+    assert!(se.contains("\"severity\":\"error\""), "got: {se}");
+    assert!(se.contains("\"line\":2"), "got: {se}");
+
+    let _ = std::fs::remove_file(&ok_path);
+    let _ = std::fs::remove_file(&bad_path);
+}
+
+#[test]
+fn e2e_v2_ai_era_run_test_and_fuzz() {
+    // 1. `i run` ignores test/fuzz blocks
+    let (code, stdout, stderr) = run_example("examples/v2_ai_era.i", None);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(
+        stdout,
+        "safe_divide(10, 0) or -1: -1\ntry ratio_plus_one(100, 4): 26\nowned_scores.len: 4\nscores[0]: 99\n"
+    );
+
+    // 2. `i test` runs all test blocks
+    let tout = Command::new(bin_path())
+        .args(["test", "examples/v2_ai_era.i", "--no-cache"])
+        .output()
+        .expect("run i test");
+    let t_stdout = String::from_utf8_lossy(&tout.stdout);
+    let t_stderr = String::from_utf8_lossy(&tout.stderr);
+    assert!(tout.status.success(), "stdout: {t_stdout}\nstderr: {t_stderr}");
+    assert!(t_stdout.contains("PASS"));
+    assert!(t_stdout.contains("3 passed, 0 failed"), "got: {t_stdout}");
+
+    // 3. `i fuzz --runs 100` runs all fuzz blocks
+    let fout = Command::new(bin_path())
+        .args(["fuzz", "examples/v2_ai_era.i", "--runs", "100"])
+        .output()
+        .expect("run i fuzz");
+    let f_stdout = String::from_utf8_lossy(&fout.stdout);
+    let f_stderr = String::from_utf8_lossy(&fout.stderr);
+    assert!(fout.status.success(), "stdout: {f_stdout}\nstderr: {f_stderr}");
+    assert!(f_stdout.contains("PASS"));
+    assert!(f_stdout.contains("2 passed, 0 failed"), "got: {f_stdout}");
+
+    // 4. Failing fuzz prints counterexample
+    let pid = std::process::id();
+    let bad_fuzz = std::env::temp_dir().join(format!("i_v2_bad_fuzz_{pid}.i"));
+    std::fs::write(
+        &bad_fuzz,
+        "fuzz \"nonzero\" with x: int64:\n    expect x != 0\n",
+    )
+    .expect("write bad fuzz temp");
+    let bfout = Command::new(bin_path())
+        .args(["fuzz", bad_fuzz.to_str().expect("utf8"), "--runs", "20"])
+        .output()
+        .expect("run failing i fuzz");
+    let _ = std::fs::remove_file(&bad_fuzz);
+    let bf_stdout = String::from_utf8_lossy(&bfout.stdout);
+    assert_eq!(bfout.status.code(), Some(1), "got: {bf_stdout}");
+    assert!(bf_stdout.contains("FAIL"), "got: {bf_stdout}");
+    assert!(bf_stdout.contains("counterexample"), "got: {bf_stdout}");
+    assert!(bf_stdout.contains("x = 0"), "got: {bf_stdout}");
 }
