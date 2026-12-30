@@ -1,8 +1,8 @@
 [package]
 name = "i-lang"
-version = "4.0.0"
+version = "5.0.0"
 edition = "2021"
-description = "Standalone systems compiler for the I programming language (.i) with effects, mocking, @derive, structured concurrency, package manager, and modern opaque-pointer LLVM IR"
+description = "Standalone systems compiler for the I programming language (.i) with tagged enums (choice/match), contracts (require/ensure), effects, @derive, concurrency, Termux/Android support, REPL, and opaque-pointer LLVM IR"
 
 [[bin]]
 name = "i"

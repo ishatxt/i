@@ -4,20 +4,21 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
-use crate::{ast, cache, codegen, error, formatter, pkg, resolver, typecheck};
+use crate::{ast, cache, codegen, error, formatter, pkg, repl, resolver, typecheck};
 
-pub const VERSION: &str = "4.0.0";
+pub const VERSION: &str = "5.0.0";
 
 pub enum CliCommand {
     Version,
     Help,
     Prompt,
+    Repl,
     New { name: String },
     AddPath { name: String, path: String },
     AddGit { url: String },
     Remove { name: String },
     Run { input: PathBuf },
-    Build { input: PathBuf, output: Option<PathBuf>, debug: bool, wasm: bool },
+    Build { input: PathBuf, output: Option<PathBuf>, debug: bool, wasm: bool, release_unchecked: bool },
     Ir { input: PathBuf },
     Ast { input: PathBuf },
     Check { input: PathBuf, json: bool, no_cache: bool },
@@ -34,6 +35,7 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         "--version" | "-V" | "version" => Ok(CliCommand::Version),
         "--help" | "-h" | "help" => Ok(CliCommand::Help),
         "prompt" => Ok(CliCommand::Prompt),
+        "repl" => Ok(CliCommand::Repl),
         "new" => {
             let name = args
                 .get(2)
@@ -183,6 +185,7 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             let mut output: Option<PathBuf> = None;
             let mut debug = false;
             let mut wasm = false;
+            let mut release_unchecked = false;
             let mut idx = 2usize;
             while idx < args.len() {
                 match args[idx].as_str() {
@@ -201,6 +204,10 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
                         wasm = true;
                         idx += 1;
                     }
+                    "--release-unchecked" => {
+                        release_unchecked = true;
+                        idx += 1;
+                    }
                     other if other.starts_with('-') => {
                         return Err(format!("Unrecognized option '{other}' for 'i build'."));
                     }
@@ -215,13 +222,14 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
                 }
             }
             let input = input.ok_or_else(|| {
-                "Missing input .i file for 'i build'. Run: i build <file.i> [-o <out>] [--debug|--wasm]".to_string()
+                "Missing input .i file for 'i build'. Run: i build <file.i> [-o <out>] [--debug|--wasm|--release-unchecked]".to_string()
             })?;
             Ok(CliCommand::Build {
                 input,
                 output,
                 debug,
                 wasm,
+                release_unchecked,
             })
         }
         other => Err(format!(
@@ -230,7 +238,21 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
     }
 }
 
-fn exe_path_for(path: PathBuf) -> PathBuf {
+pub fn temp_dir() -> PathBuf {
+    if let Ok(val) = env::var("TMPDIR") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    env::temp_dir()
+}
+
+pub fn is_android_or_termux() -> bool {
+    cfg!(target_os = "android") || env::var("TERMUX_VERSION").is_ok()
+}
+
+pub fn exe_path_for(path: PathBuf) -> PathBuf {
     if cfg!(windows) && path.extension().is_none() {
         let mut s = path.into_os_string();
         s.push(".exe");
@@ -242,18 +264,25 @@ fn exe_path_for(path: PathBuf) -> PathBuf {
 
 fn effective_link_libs(unit: &resolver::ResolvedUnit) -> Vec<String> {
     let mut libs = unit.link_libs.clone();
-    if unit.has_parallel && !cfg!(windows) && !libs.iter().any(|l| l == "-lpthread") {
+    if unit.has_parallel
+        && !cfg!(windows)
+        && !is_android_or_termux()
+        && !libs.iter().any(|l| l == "-lpthread")
+    {
         libs.push("-lpthread".to_string());
     }
     libs
 }
 
-fn invoke_clang(ll_path: &Path, bin_path: &Path, link_libs: &[String], debug: bool) -> Result<(), ()> {
+pub fn invoke_clang_with_flags(
+    ll_path: &Path,
+    bin_path: &Path,
+    link_libs: &[String],
+    opt_flags: &[&str],
+) -> Result<(), ()> {
     let mut cmd = Command::new("clang");
-    if debug {
-        cmd.arg("-O0").arg("-g");
-    } else {
-        cmd.arg("-O3");
+    for f in opt_flags {
+        cmd.arg(f);
     }
     cmd.arg("-Wno-override-module")
         .arg(ll_path)
@@ -287,6 +316,14 @@ fn invoke_clang(ll_path: &Path, bin_path: &Path, link_libs: &[String], debug: bo
         return Err(());
     }
     Ok(())
+}
+
+fn invoke_clang(ll_path: &Path, bin_path: &Path, link_libs: &[String], debug: bool) -> Result<(), ()> {
+    if debug {
+        invoke_clang_with_flags(ll_path, bin_path, link_libs, &["-O0", "-g"])
+    } else {
+        invoke_clang_with_flags(ll_path, bin_path, link_libs, &["-O3"])
+    }
 }
 
 fn invoke_clang_wasm(ll_path: &Path, wasm_path: &Path) -> Result<(), ()> {
@@ -392,9 +429,10 @@ i check main.i\n\
     Ok(())
 }
 
-fn compile_unit_with_mode(
+fn compile_unit_with_options(
     input: &Path,
     mode: codegen::CompileMode,
+    contracts_enabled: bool,
 ) -> Result<(resolver::ResolvedUnit, String), ()> {
     let unit = match resolver::load_with_imports(input) {
         Ok(u) => u,
@@ -407,12 +445,17 @@ fn compile_unit_with_mode(
         error::print_diagnostics(&diags, &unit.sources);
         return Err(());
     }
-    let ir = codegen::emit_llvm_ir_with_mode(&unit.program, mode);
+    let ir = codegen::emit_llvm_ir_with_options(
+        &unit.program,
+        mode,
+        cfg!(windows),
+        contracts_enabled,
+    );
     Ok((unit, ir))
 }
 
 fn compile_unit(input: &Path) -> Result<(resolver::ResolvedUnit, String), ()> {
-    compile_unit_with_mode(input, codegen::CompileMode::Normal)
+    compile_unit_with_options(input, codegen::CompileMode::Normal, true)
 }
 
 pub fn execute(cmd: CliCommand) -> i32 {
@@ -429,6 +472,7 @@ pub fn execute(cmd: CliCommand) -> i32 {
             error::print_prompt();
             0
         }
+        CliCommand::Repl => repl::run_repl(),
         CliCommand::New { name } => {
             if create_new_project(&name).is_ok() { 0 } else { 1 }
         }
@@ -567,7 +611,7 @@ pub fn execute(cmd: CliCommand) -> i32 {
                 .and_then(|s| s.to_str())
                 .unwrap_or("out");
             let pid = process::id();
-            let tmp_dir = env::temp_dir();
+            let tmp_dir = temp_dir();
             let ll_path = tmp_dir.join(format!("i_test_{stem}_{pid}.ll"));
             let bin_path = exe_path_for(tmp_dir.join(format!("i_test_{stem}_{pid}")));
 
@@ -640,7 +684,7 @@ pub fn execute(cmd: CliCommand) -> i32 {
                 .and_then(|s| s.to_str())
                 .unwrap_or("out");
             let pid = process::id();
-            let tmp_dir = env::temp_dir();
+            let tmp_dir = temp_dir();
             let ll_path = tmp_dir.join(format!("i_fuzz_{stem}_{pid}.ll"));
             let bin_path = exe_path_for(tmp_dir.join(format!("i_fuzz_{stem}_{pid}")));
 
@@ -720,13 +764,14 @@ pub fn execute(cmd: CliCommand) -> i32 {
             error::print_success(&format!("formatted {}", input.display()));
             0
         }
-        CliCommand::Build { input, output, debug, wasm } => {
+        CliCommand::Build { input, output, debug, wasm, release_unchecked } => {
             let mode = if wasm {
                 codegen::CompileMode::Wasm
             } else {
                 codegen::CompileMode::Normal
             };
-            let (unit, ir) = match compile_unit_with_mode(&input, mode) {
+            let contracts_enabled = !release_unchecked;
+            let (unit, ir) = match compile_unit_with_options(&input, mode, contracts_enabled) {
                 Ok(pair) => pair,
                 Err(()) => return 1,
             };
@@ -735,7 +780,7 @@ pub fn execute(cmd: CliCommand) -> i32 {
                 .and_then(|s| s.to_str())
                 .unwrap_or("out");
             let pid = process::id();
-            let ll_path = env::temp_dir().join(format!("i_build_{stem}_{pid}.ll"));
+            let ll_path = temp_dir().join(format!("i_build_{stem}_{pid}.ll"));
             let bin_path = if wasm {
                 output.unwrap_or_else(|| PathBuf::from(format!("{stem}.wasm")))
             } else {
@@ -772,7 +817,7 @@ pub fn execute(cmd: CliCommand) -> i32 {
                 .and_then(|s| s.to_str())
                 .unwrap_or("out");
             let pid = process::id();
-            let tmp_dir = env::temp_dir();
+            let tmp_dir = temp_dir();
             let ll_path = tmp_dir.join(format!("i_run_{stem}_{pid}.ll"));
             let bin_path = exe_path_for(tmp_dir.join(format!("i_run_{stem}_{pid}")));
 

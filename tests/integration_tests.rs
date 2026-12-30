@@ -355,7 +355,7 @@ fn v2_wasm_ir_and_prompt() {
     let out = Command::new(bin_path()).arg("prompt").output().expect("run i prompt");
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("v4.0.0"));
+    assert!(text.contains("v5.0.0"));
     assert!(text.contains("needs"));
     assert!(text.contains("can fail"));
     assert!(text.contains("move"));
@@ -363,6 +363,11 @@ fn v2_wasm_ir_and_prompt() {
     assert!(text.contains("with mock files"));
     assert!(text.contains("@derive"));
     assert!(text.contains("parallel:"));
+    assert!(text.contains("choice"));
+    assert!(text.contains("match"));
+    assert!(text.contains("require"));
+    assert!(text.contains("ensure"));
+    assert!(text.contains("i repl"));
 }
 
 #[test]
@@ -465,13 +470,15 @@ fn e2e_v2_ai_era_run_test_and_fuzz() {
 fn v4_version_and_help() {
     let v = Command::new(bin_path()).arg("--version").output().expect("version");
     assert!(v.status.success());
-    assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), "I Programming Language v4.0.0");
+    assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), "I Programming Language v5.0.0");
 
     let h = Command::new(bin_path()).arg("--help").output().expect("help");
     assert!(h.status.success());
     let ht = String::from_utf8_lossy(&h.stdout);
     assert!(ht.contains("i add <name> --path <dir>"));
     assert!(ht.contains("i remove <name>"));
+    assert!(ht.contains("i repl"));
+    assert!(ht.contains("--release-unchecked"));
 }
 
 #[test]
@@ -710,3 +717,183 @@ fn e2e_v4_blood_level_run_and_test() {
     assert!(t_stdout.contains("2 passed, 0 failed"), "got: {t_stdout}");
 }
 
+#[test]
+fn v5_choice_match_exhaustiveness_and_ir() {
+    let ok = "\
+choice UnitOnly:
+    A
+    B
+
+choice Status:
+    Idle
+    Loading(percent: int64)
+    Failed(reason: str)
+
+u = UnitOnly.A
+match u:
+    A -> say \"a\"
+    B -> say \"b\"
+
+s = Status.Loading(percent: 75)
+match s:
+    Idle ->
+        say \"Waiting...\"
+    Loading(p) ->
+        say \"Loading: {p}%\"
+    Failed(msg) ->
+        say \"Error: {msg}\"
+";
+    let prog = check_source(ok).expect("exhaustive choice/match must pass");
+    let ir = codegen::emit_llvm_ir(&prog);
+    assert!(ir.contains("%struct.UnitOnly = type { i32 }"), "ir:\n{ir}");
+    assert!(ir.contains("%struct.Status = type { i32, [8 x i8] }"), "ir:\n{ir}");
+    assert!(ir.contains("switch i32"), "ir:\n{ir}");
+    assert!(!ir.contains("i8*"));
+    assert!(!ir.contains("i64*"));
+    assert!(!ir.contains("ptr*"));
+
+    // Wildcard fallback makes match exhaustive
+    let wild = "\
+choice Status:
+    Idle
+    Loading(percent: int64)
+    Failed(reason: str)
+
+s = Status.Idle
+match s:
+    Idle -> say \"idle\"
+    _ -> say \"other\"
+";
+    check_source(wild).expect("wildcard match must pass");
+
+    // Missing variant arm must error with exact missing variant name
+    let missing = "\
+choice Status:
+    Idle
+    Loading(percent: int64)
+    Failed(reason: str)
+
+s = Status.Idle
+match s:
+    Idle -> say \"idle\"
+    Loading(p) -> say \"{p}\"
+";
+    let errs = check_source(missing).expect_err("non-exhaustive match must fail");
+    assert!(
+        errs.iter().any(|d| d.message.contains("Failed") && d.message.contains("non-exhaustive")),
+        "unexpected diagnostics: {:?}",
+        errs
+    );
+    assert!(
+        errs.iter().any(|d| d.hint.as_deref().unwrap_or("").contains("_ ->")),
+        "expected wildcard fallback hint: {:?}",
+        errs
+    );
+}
+
+#[test]
+fn v5_contracts_ir_and_runtime_violation() {
+    let src = "\
+to withdraw(balance: int64, amount: int64) -> int64:
+    require amount > 0
+    require balance >= amount
+    ensure result >= 0
+    give balance - amount
+
+say withdraw(100, 40)
+";
+    let prog = check_source(src).expect("valid contracts must check");
+    let checked_ir = codegen::emit_llvm_ir_with_options(&prog, codegen::CompileMode::Normal, false, true);
+    assert!(checked_ir.contains("contract violation (require) in 'withdraw'"));
+    assert!(checked_ir.contains("contract violation (ensure) in 'withdraw'"));
+    assert!(!checked_ir.contains("i8*"));
+
+    let unchecked_ir = codegen::emit_llvm_ir_with_options(&prog, codegen::CompileMode::Normal, false, false);
+    assert!(!unchecked_ir.contains("contract violation"));
+
+    // End-to-end runtime require violation exits 1 with clear message
+    let pid = std::process::id();
+    let bad_req = std::env::temp_dir().join(format!("i_v5_bad_req_{pid}.i"));
+    std::fs::write(
+        &bad_req,
+        "to withdraw(balance: int64, amount: int64) -> int64:\n    require amount > 0\n    give balance - amount\nsay withdraw(100, -5)\n",
+    )
+    .expect("write bad req temp");
+    let req_out = Command::new(bin_path())
+        .args(["run", bad_req.to_str().expect("utf8")])
+        .output()
+        .expect("run bad require");
+    let _ = std::fs::remove_file(&bad_req);
+    assert_eq!(req_out.status.code(), Some(1));
+    let req_stdout = String::from_utf8_lossy(&req_out.stdout);
+    assert!(
+        req_stdout.contains("contract violation (require) in 'withdraw' at line 2"),
+        "got: {req_stdout}"
+    );
+
+    // End-to-end runtime ensure violation exits 1 with clear message
+    let bad_ens = std::env::temp_dir().join(format!("i_v5_bad_ens_{pid}.i"));
+    std::fs::write(
+        &bad_ens,
+        "to buggy(x: int64) -> int64:\n    ensure result >= 0\n    give x - 10\nsay buggy(3)\n",
+    )
+    .expect("write bad ens temp");
+    let ens_out = Command::new(bin_path())
+        .args(["run", bad_ens.to_str().expect("utf8")])
+        .output()
+        .expect("run bad ensure");
+    let _ = std::fs::remove_file(&bad_ens);
+    assert_eq!(ens_out.status.code(), Some(1));
+    let ens_stdout = String::from_utf8_lossy(&ens_out.stdout);
+    assert!(
+        ens_stdout.contains("contract violation (ensure) in 'buggy' at line 2"),
+        "got: {ens_stdout}"
+    );
+}
+
+#[test]
+fn v5_repl_smoke_test() {
+    let mut child = Command::new(bin_path())
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn i repl");
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"say 2 + 2\n:quit\n");
+    }
+    let out = child.wait_with_output().expect("wait i repl");
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("4"), "expected 4 in REPL output, got: {stdout}");
+}
+
+#[test]
+fn e2e_v5_road_to_blood_run_test_and_fuzz() {
+    let (code, stdout, stderr) = run_example("examples/v5_road_to_blood.i", None);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(
+        stdout,
+        "Waiting...\nLoading: 75%\nError: timeout\nDirection: up\nBalance after withdraw: 65\n"
+    );
+
+    let tout = Command::new(bin_path())
+        .args(["test", "examples/v5_road_to_blood.i", "--no-cache"])
+        .output()
+        .expect("run i test v5_road_to_blood");
+    let t_stdout = String::from_utf8_lossy(&tout.stdout);
+    let t_stderr = String::from_utf8_lossy(&tout.stderr);
+    assert!(tout.status.success(), "stdout: {t_stdout}\nstderr: {t_stderr}");
+    assert!(t_stdout.contains("1 passed, 0 failed"), "got: {t_stdout}");
+
+    let fout = Command::new(bin_path())
+        .args(["fuzz", "examples/v5_road_to_blood.i", "--runs", "200"])
+        .output()
+        .expect("run i fuzz v5_road_to_blood");
+    let f_stdout = String::from_utf8_lossy(&fout.stdout);
+    let f_stderr = String::from_utf8_lossy(&fout.stderr);
+    assert!(fout.status.success(), "stdout: {f_stdout}\nstderr: {f_stderr}");
+    assert!(f_stdout.contains("1 passed, 0 failed"), "got: {f_stdout}");
+}

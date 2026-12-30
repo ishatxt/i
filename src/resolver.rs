@@ -26,6 +26,11 @@ fn stmts_have_parallel(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
+            StmtKind::Match { arms, .. } => {
+                if arms.iter().any(|arm| stmts_have_parallel(&arm.body)) {
+                    return true;
+                }
+            }
             StmtKind::While { body, .. }
             | StmtKind::Repeat { body, .. }
             | StmtKind::Fn { body, .. }
@@ -171,6 +176,7 @@ fn load_recursive(
             }
             StmtKind::Fn { .. }
             | StmtKind::Group { .. }
+            | StmtKind::Choice { .. }
             | StmtKind::External { .. }
             | StmtKind::Let { is_const: true, .. } => {
                 if is_entry {

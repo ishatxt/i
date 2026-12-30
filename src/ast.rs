@@ -249,6 +249,29 @@ pub struct TaskStmt {
 }
 
 #[derive(Debug, Clone)]
+pub struct ChoiceVariant {
+    pub name: String,
+    pub fields: Vec<GroupField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum MatchPattern {
+    Variant {
+        name: String,
+        bindings: Vec<String>,
+    },
+    Wildcard,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: MatchPattern,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
     pub ty: Type,
@@ -350,6 +373,7 @@ pub enum ExprKind {
     Try(Box<Expr>),
     Move(String),
     Call { callee: String, args: Vec<NamedArg> },
+    ChoiceInit { choice_name: String, variant: String, args: Vec<NamedArg> },
     Index { target: Box<Expr>, index: Box<Expr> },
     Field { target: Box<Expr>, field: String },
     Method { target: Box<Expr>, name: String, args: Vec<Expr> },
@@ -452,6 +476,16 @@ pub enum StmtKind {
         derives: Vec<DeriveTrait>,
         fields: Vec<GroupField>,
     },
+    Choice {
+        name: String,
+        variants: Vec<ChoiceVariant>,
+    },
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+    },
+    Require(Expr),
+    Ensure(Expr),
     WithMock {
         kind: MockKind,
         body: Vec<Stmt>,

@@ -125,6 +125,10 @@ pub fn suggest_hint(message: &str) -> String {
         "Valid types: int8, int16, int32, int64, uint8, uint32, uint64, float32, float64, bool, str, ptr, ptr of T, or a group name.".to_string()
     } else if m.contains("address of") || m.contains("value at") || m.contains("pointer") {
         "Use 'address of <var>' to get a pointer and 'value at <ptr>' to read or write through it.".to_string()
+    } else if m.contains("non-exhaustive") {
+        "Add the missing variant arm(s) or a '_ ->' fallback arm to handle every case.".to_string()
+    } else if m.contains("require") || m.contains("ensure") {
+        "Use 'require <bool>' or 'ensure <bool>' inside a 'to' function ('result' holds the return value in 'ensure').".to_string()
     } else {
         "Check the highlighted line for typos, missing ':', or mismatched types.".to_string()
     }
@@ -228,6 +232,7 @@ pub fn print_clang_missing_error() {
         paint(CYAN, "Install LLVM/clang for your operating system:")
     );
     eprintln!("    {} sudo apt install clang", paint(DIM, "Ubuntu/Debian:"));
+    eprintln!("    {} pkg install rust clang", paint(DIM, "Termux:       "));
     eprintln!("    {} xcode-select --install", paint(DIM, "macOS:        "));
     eprintln!("    {} winget install LLVM.LLVM", paint(DIM, "Windows:      "));
 }
@@ -300,7 +305,7 @@ pub fn print_version(version: &str) {
 pub fn print_prompt() {
     print!(
         "{}",
-        r#"# I Programming Language v4.0.0 — Compact AI/LLM Specification
+        r#"# I Programming Language v5.0.0 — Compact AI/LLM Specification
 
 ## Core Syntax Rules
 - File extension: `.i`. Indentation-based (4 spaces), `#` comments, no semicolons, no curly braces.
@@ -311,6 +316,37 @@ pub fn print_prompt() {
 - Casts & size: `x as float64`, `sizeof(int64)`.
 - Control flow: `if cond:`, `else if cond:`, `else:`, `while cond:`, `repeat 5 times:`, `repeat i from 1 to 10:`, `repeat item in list:`, `break`, `continue`.
 - Operators: `+ - * / %`, `== != < <= > >=`, short-circuit `and` / `or`, `not`, `= += -= *= /=`.
+
+## Tagged Enums & Exhaustive `match` (`choice`)
+```
+choice Status:
+    Idle
+    Loading(percent: int64)
+    Failed(reason: str)
+
+s = Status.Loading(percent: 75)
+match s:
+    Idle ->
+        say "Waiting..."
+    Loading(p) ->
+        say "Loading: {p}%"
+    Failed(msg) ->
+        say "Error: {msg}"
+```
+- Supports single-line (`Idle -> say "ok"`) and indented block arms, plus `_ ->` wildcard fallback.
+- Compile-time exhaustiveness rejects missing variants with the exact missing name(s).
+
+## Verification Contracts (`require` & `ensure`)
+```
+to withdraw(balance: int64, amount: int64) -> int64:
+    require amount > 0
+    require balance >= amount
+    ensure result >= 0
+    give balance - amount
+```
+- `require` runs at function entry; `ensure` runs before every `give` with immutable `result`.
+- Fails cleanly with `contract violation (require|ensure) in '<fn>' at line <N>`.
+- Strip checks for production with `i build file.i --release-unchecked` (always on in `run`/`test`/`fuzz`).
 
 ## Functions & Pure-by-Default Effects (`needs`)
 - Functions use `to` and return with `give`:
@@ -395,10 +431,11 @@ fuzz "adding zero is identity" with x: int64:
 ## CLI Commands
 - `i new <name>` — create starter project
 - `i run <file.i>` — compile (`clang -O3`) and execute
-- `i build <file.i> [-o <out>] [--debug] [--wasm]` — build native binary or WebAssembly
+- `i repl` — interactive REPL (`:help`, `:clear`, `:ir`, `:quit`)
+- `i build <file.i> [-o <out>] [--debug] [--wasm] [--release-unchecked]` — build native binary or WebAssembly
 - `i test <file.i> [--no-cache]` — run all `test` blocks (cached in `.i-cache/`)
 - `i fuzz <file.i> [--runs N]` — fuzz all `fuzz` blocks (default N=200)
-- `i check <file.i> [--json] [--no-cache]` — check syntax/types/effects/errors/moves
+- `i check <file.i> [--json] [--no-cache]` — check syntax/types/effects/errors/moves/exhaustiveness
 - `i add <name> --path <dir>` | `i add <git_url>` | `i remove <name>` — manage packages (`i.toml` / `i.lock`)
 - `i ir <file.i>` | `i ast <file.i>` | `i fmt <file.i>` | `i prompt` | `i --version`
 "#
@@ -419,7 +456,8 @@ pub fn print_help(version: &str) {
     println!("{}", paint(BOLD, "Commands:"));
     println!("  {}  Create a new starter project folder", paint(CYAN_BOLD, "i new <name>                                "));
     println!("  {}  Compile with clang -O3 and execute", paint(CYAN_BOLD, "i run <file.i>                              "));
-    println!("  {}  Build native binary or WebAssembly", paint(CYAN_BOLD, "i build <file.i> [-o <out>] [--debug|--wasm]"));
+    println!("  {}  Start interactive I REPL (clang -O0)", paint(CYAN_BOLD, "i repl                                      "));
+    println!("  {}  Build binary (--debug/--wasm/--release-unchecked)", paint(CYAN_BOLD, "i build <file.i> [-o <out>] [flags]         "));
     println!("  {}  Run built-in test blocks", paint(CYAN_BOLD, "i test <file.i> [--no-cache]                "));
     println!("  {}  Run built-in fuzz blocks (default 200)", paint(CYAN_BOLD, "i fuzz <file.i> [--runs N]                  "));
     println!("  {}  Check syntax, types, effects & ownership", paint(CYAN_BOLD, "i check <file.i> [--json] [--no-cache]      "));

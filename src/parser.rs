@@ -1,7 +1,7 @@
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, DeriveTrait, Effect, Expr, ExprKind, FuzzParam, GroupField,
-    InterpPart, MockKind, NamedArg, Param, Program, RepeatKind, Stmt, StmtKind, TaskStmt, Type,
-    UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, ChoiceVariant, DeriveTrait, Effect, Expr, ExprKind,
+    FuzzParam, GroupField, InterpPart, MatchArm, MatchPattern, MockKind, NamedArg, Param, Program,
+    RepeatKind, Stmt, StmtKind, TaskStmt, Type, UnaryOp,
 };
 use crate::error::Diagnostic;
 use crate::lexer;
@@ -378,6 +378,186 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_choice_stmt(&mut self, start_span: Span) -> Option<Stmt> {
+        self.pos += 1; // consume 'choice'
+        let (name, _) = self.expect_ident("choice name")?;
+        self.expect_colon();
+        if matches!(self.peek(0).kind, TokenKind::Newline) {
+            self.pos += 1;
+        }
+        self.skip_newlines();
+        if !matches!(self.peek(0).kind, TokenKind::Indent) {
+            let bad = self.peek(0).clone();
+            self.diags.push(
+                Diagnostic::error(bad.span.clone(), "expected indented choice variants")
+                    .with_hint("Indent each variant by 4 spaces, for example:    Idle"),
+            );
+            return None;
+        }
+        self.pos += 1;
+        let mut variants = Vec::new();
+        self.skip_newlines();
+        while !self.is_eof() && !matches!(self.peek(0).kind, TokenKind::Dedent) {
+            let Some((vname, vspan)) = self.expect_ident("variant name") else {
+                self.sync_line();
+                self.skip_newlines();
+                continue;
+            };
+            let fields = if matches!(self.peek(0).kind, TokenKind::LParen) {
+                match self.parse_params() {
+                    Some(ps) => ps
+                        .into_iter()
+                        .map(|p| GroupField {
+                            name: p.name,
+                            ty: p.ty,
+                            span: p.span,
+                        })
+                        .collect(),
+                    None => {
+                        self.sync_line();
+                        self.skip_newlines();
+                        continue;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            variants.push(ChoiceVariant {
+                name: vname,
+                fields,
+                span: vspan,
+            });
+            self.expect_newline_or_eof();
+            self.skip_newlines();
+        }
+        if matches!(self.peek(0).kind, TokenKind::Dedent) {
+            self.pos += 1;
+        }
+        Some(Stmt {
+            kind: StmtKind::Choice { name, variants },
+            span: start_span,
+        })
+    }
+
+    fn parse_match_stmt(&mut self, start_span: Span) -> Option<Stmt> {
+        self.pos += 1; // consume 'match'
+        let scrutinee = self.parse_expr()?;
+        self.expect_colon();
+        if matches!(self.peek(0).kind, TokenKind::Newline) {
+            self.pos += 1;
+        }
+        self.skip_newlines();
+        if !matches!(self.peek(0).kind, TokenKind::Indent) {
+            let bad = self.peek(0).clone();
+            self.diags.push(
+                Diagnostic::error(bad.span.clone(), "expected indented match arms")
+                    .with_hint("Write each arm indented by 4 spaces, for example:    Idle -> say \"Waiting\""),
+            );
+            return None;
+        }
+        self.pos += 1;
+        let mut arms = Vec::new();
+        self.skip_newlines();
+        while !self.is_eof() && !matches!(self.peek(0).kind, TokenKind::Dedent) {
+            let arm_tok = self.peek(0).clone();
+            let pattern = match &arm_tok.kind {
+                TokenKind::Ident(s) if s == "_" => {
+                    self.pos += 1;
+                    MatchPattern::Wildcard
+                }
+                TokenKind::Ident(vname) => {
+                    let vname = vname.clone();
+                    self.pos += 1;
+                    let mut bindings = Vec::new();
+                    if matches!(self.peek(0).kind, TokenKind::LParen) {
+                        self.pos += 1;
+                        while !self.is_eof() && !matches!(self.peek(0).kind, TokenKind::RParen) {
+                            let Some((bname, _)) = self.expect_ident("pattern binding name") else {
+                                self.sync_line();
+                                break;
+                            };
+                            bindings.push(bname);
+                            if matches!(self.peek(0).kind, TokenKind::Comma) {
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if matches!(self.peek(0).kind, TokenKind::RParen) {
+                            self.pos += 1;
+                        } else {
+                            let bad = self.peek(0).clone();
+                            self.diags.push(Diagnostic::error(
+                                bad.span.clone(),
+                                "expected ')' to close match pattern bindings",
+                            ));
+                            self.sync_line();
+                            self.skip_newlines();
+                            continue;
+                        }
+                    }
+                    MatchPattern::Variant {
+                        name: vname,
+                        bindings,
+                    }
+                }
+                _ => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            arm_tok.span.clone(),
+                            format!(
+                                "expected variant name or '_' in match arm (got {})",
+                                arm_tok.kind.describe()
+                            ),
+                        )
+                        .with_hint("Write match arms like: Loading(p) -> say \"Loading: {p}%\""),
+                    );
+                    self.sync_line();
+                    self.skip_newlines();
+                    continue;
+                }
+            };
+            if !matches!(self.peek(0).kind, TokenKind::Arrow) {
+                let bad = self.peek(0).clone();
+                self.diags.push(
+                    Diagnostic::error(
+                        bad.span.clone(),
+                        format!(
+                            "expected '->' in match arm (got {})",
+                            bad.kind.describe()
+                        ),
+                    )
+                    .with_hint("Put '->' between the variant pattern and its action."),
+                );
+                self.sync_line();
+                self.skip_newlines();
+                continue;
+            }
+            self.pos += 1; // consume '->'
+            let body = if matches!(self.peek(0).kind, TokenKind::Newline) {
+                self.parse_block()
+            } else {
+                match self.parse_stmt() {
+                    Some(s) => vec![s],
+                    None => Vec::new(),
+                }
+            };
+            arms.push(MatchArm {
+                pattern,
+                body,
+                span: arm_tok.span,
+            });
+            self.skip_newlines();
+        }
+        if matches!(self.peek(0).kind, TokenKind::Dedent) {
+            self.pos += 1;
+        }
+        Some(Stmt {
+            kind: StmtKind::Match { scrutinee, arms },
+            span: start_span,
+        })
+    }
+
     pub fn parse_program(&mut self) -> Program {
         let mut statements = Vec::new();
         self.skip_newlines();
@@ -545,6 +725,20 @@ impl<'a> Parser<'a> {
                 self.parse_group_stmt(derives, tok.span)
             }
             TokenKind::Group => self.parse_group_stmt(Vec::new(), tok.span),
+            TokenKind::Choice => self.parse_choice_stmt(tok.span),
+            TokenKind::Match => self.parse_match_stmt(tok.span),
+            TokenKind::Require => {
+                self.pos += 1;
+                let cond = self.parse_expr()?;
+                self.expect_newline_or_eof();
+                Some(Stmt { kind: StmtKind::Require(cond), span: tok.span })
+            }
+            TokenKind::Ensure => {
+                self.pos += 1;
+                let cond = self.parse_expr()?;
+                self.expect_newline_or_eof();
+                Some(Stmt { kind: StmtKind::Ensure(cond), span: tok.span })
+            }
             TokenKind::With => {
                 self.pos += 1;
                 let mock_tok = self.peek(0).clone();
@@ -1128,6 +1322,22 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     let (field, fspan) = self.expect_ident("field or method name")?;
                     if matches!(self.peek(0).kind, TokenKind::LParen) {
+                        let is_named = matches!(self.peek(1).kind, TokenKind::Ident(_))
+                            && matches!(self.peek(2).kind, TokenKind::Colon);
+                        if is_named {
+                            if let ExprKind::Ident(choice_name) = expr.kind.clone() {
+                                let args = self.parse_call_args()?;
+                                expr = Expr {
+                                    kind: ExprKind::ChoiceInit {
+                                        choice_name,
+                                        variant: field,
+                                        args,
+                                    },
+                                    span: fspan,
+                                };
+                                continue;
+                            }
+                        }
                         self.pos += 1;
                         let mut args = Vec::new();
                         while !self.is_eof() && !matches!(self.peek(0).kind, TokenKind::RParen) {

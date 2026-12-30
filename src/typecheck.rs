@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, DeriveTrait, Effect, Expr, ExprKind, GroupField, InterpPart,
-    Program, RepeatKind, Stmt, StmtKind, Type, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, ChoiceVariant, DeriveTrait, Effect, Expr, ExprKind,
+    GroupField, InterpPart, MatchPattern, NamedArg, Program, RepeatKind, Stmt, StmtKind, Type,
+    UnaryOp,
 };
 use crate::error::{closest_match, Diagnostic};
 use crate::stdlib::{lookup_builtin, BuiltinKind, BUILTIN_NAMES};
@@ -125,6 +126,7 @@ struct Checker {
     fns: HashMap<String, FnSig>,
     groups: HashMap<String, Vec<GroupField>>,
     group_derives: HashMap<String, Vec<DeriveTrait>>,
+    choices: HashMap<String, Vec<ChoiceVariant>>,
     consts: HashMap<String, Type>,
     scopes: Vec<HashMap<String, VarInfo>>,
     current_ret: Type,
@@ -143,6 +145,7 @@ impl Checker {
             fns: HashMap::new(),
             groups: HashMap::new(),
             group_derives: HashMap::new(),
+            choices: HashMap::new(),
             consts: HashMap::new(),
             scopes: vec![HashMap::new()],
             current_ret: Type::Void,
@@ -188,7 +191,7 @@ impl Checker {
                     Self::collect_task_conflicts(target, refs);
                 }
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { args, .. } | ExprKind::ChoiceInit { args, .. } => {
                 for a in args {
                     Self::collect_task_conflicts(&a.value, refs);
                 }
@@ -333,12 +336,13 @@ impl Checker {
     fn validate_type_exists(&mut self, ty: &Type, span: &Span) {
         match ty {
             Type::Group(name) => {
-                if !self.groups.contains_key(name) {
-                    let group_names: Vec<String> = self.groups.keys().cloned().collect();
-                    let refs: Vec<&str> = group_names.iter().map(|s| s.as_str()).collect();
+                if !self.groups.contains_key(name) && !self.choices.contains_key(name) {
+                    let mut type_names: Vec<String> = self.groups.keys().cloned().collect();
+                    type_names.extend(self.choices.keys().cloned());
+                    let refs: Vec<&str> = type_names.iter().map(|s| s.as_str()).collect();
                     let mut diag = Diagnostic::error(span.clone(), format!("unknown type '{name}'"));
                     if let Some(sugg) = closest_match(name, refs) {
-                        diag = diag.with_hint(format!("Did you mean group '{sugg}'?"));
+                        diag = diag.with_hint(format!("Did you mean '{sugg}'?"));
                     }
                     self.diags.push(diag);
                 }
@@ -346,6 +350,116 @@ impl Checker {
             Type::Ptr(inner) | Type::List(inner) => self.validate_type_exists(inner, span),
             _ => {}
         }
+    }
+
+    fn check_choice_init(
+        &mut self,
+        choice_name: &str,
+        variant_name: &str,
+        args: &[NamedArg],
+        span: &Span,
+    ) -> Type {
+        let Some(variants) = self.choices.get(choice_name).cloned() else {
+            self.diags.push(Diagnostic::error(
+                span.clone(),
+                format!("unknown choice '{choice_name}'"),
+            ));
+            for arg in args {
+                self.check_expr(&arg.value);
+            }
+            return Type::Group(choice_name.to_string());
+        };
+        let Some(variant) = variants.iter().find(|v| v.name == variant_name) else {
+            let refs: Vec<&str> = variants.iter().map(|v| v.name.as_str()).collect();
+            let mut diag = Diagnostic::error(
+                span.clone(),
+                format!("choice '{choice_name}' has no variant '{variant_name}'"),
+            );
+            if let Some(sugg) = closest_match(variant_name, refs) {
+                diag = diag.with_hint(format!("Did you mean '{choice_name}.{sugg}'?"));
+            }
+            self.diags.push(diag);
+            for arg in args {
+                self.check_expr(&arg.value);
+            }
+            return Type::Group(choice_name.to_string());
+        };
+
+        let fields = &variant.fields;
+        if fields.is_empty() && !args.is_empty() {
+            self.diags.push(Diagnostic::error(
+                span.clone(),
+                format!("variant '{choice_name}.{variant_name}' takes no fields, got {}", args.len()),
+            ));
+            for arg in args {
+                self.check_expr(&arg.value);
+            }
+            return Type::Group(choice_name.to_string());
+        }
+
+        let mut seen = vec![false; fields.len()];
+        for (idx, arg) in args.iter().enumerate() {
+            let got = self.check_expr(&arg.value);
+            let matched = match &arg.name {
+                Some(n) => fields.iter().position(|f| &f.name == n),
+                None => {
+                    if idx < fields.len() {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                }
+            };
+            match matched {
+                Some(fi) => {
+                    if seen[fi] {
+                        self.diags.push(Diagnostic::error(
+                            arg.value.span.clone(),
+                            format!(
+                                "field '{}' specified more than once in '{choice_name}.{variant_name}'",
+                                fields[fi].name
+                            ),
+                        ));
+                    }
+                    seen[fi] = true;
+                    if !is_assignable(&fields[fi].ty, &got) {
+                        self.diags.push(Diagnostic::error(
+                            arg.value.span.clone(),
+                            format!(
+                                "field '{}' in '{choice_name}.{variant_name}' expects {}, got {}",
+                                fields[fi].name,
+                                fields[fi].ty.display_name(),
+                                got.display_name()
+                            ),
+                        ));
+                    }
+                }
+                None => {
+                    let label = arg.name.clone().unwrap_or_else(|| format!("#{}", idx + 1));
+                    let refs: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+                    let mut diag = Diagnostic::error(
+                        arg.value.span.clone(),
+                        format!("variant '{choice_name}.{variant_name}' has no field '{label}'"),
+                    );
+                    if let Some(sugg) = arg.name.as_deref().and_then(|n| closest_match(n, refs)) {
+                        diag = diag.with_hint(format!("Did you mean '{sugg}'?"));
+                    }
+                    self.diags.push(diag);
+                }
+            }
+        }
+        for (fi, f) in fields.iter().enumerate() {
+            if !seen[fi] {
+                self.diags.push(Diagnostic::error(
+                    span.clone(),
+                    format!(
+                        "missing field '{}' in '{choice_name}.{variant_name}'",
+                        f.name
+                    ),
+                ));
+            }
+        }
+        Type::Group(choice_name.to_string())
     }
 
     fn is_fallible_expr(&self, expr: &Expr) -> bool {
@@ -732,12 +846,30 @@ impl Checker {
                     }
                 }
             }
+            ExprKind::ChoiceInit { choice_name, variant, args } => {
+                self.check_choice_init(choice_name, variant, args, &expr.span)
+            }
             ExprKind::Field { target, field } => {
+                if let ExprKind::Ident(cname) = &target.kind {
+                    if self.lookup_var(cname).is_none() && self.choices.contains_key(cname) {
+                        return self.check_choice_init(cname, field, &[], &expr.span);
+                    }
+                }
                 let tt = self.check_expr(target);
                 match tt {
                     Type::List(_) if field == "len" => Type::Int64,
                     Type::Str if field == "len" => Type::Int64,
                     Type::Group(gname) => {
+                        if self.choices.contains_key(&gname) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    expr.span.clone(),
+                                    format!("cannot access field '{field}' directly on choice '{gname}'"),
+                                )
+                                .with_hint(format!("Use 'match' on this '{gname}' value to unpack its variant.")),
+                            );
+                            return Type::Int64;
+                        }
                         let fields = self.groups.get(&gname).cloned().unwrap_or_default();
                         if let Some(f) = fields.iter().find(|f| &f.name == field) {
                             f.ty.clone()
@@ -766,6 +898,16 @@ impl Checker {
                 }
             }
             ExprKind::Method { target, name, args } => {
+                if let ExprKind::Ident(cname) = &target.kind {
+                    if self.lookup_var(cname).is_none() && self.choices.contains_key(cname) {
+                        let named: Vec<NamedArg> = args
+                            .iter()
+                            .cloned()
+                            .map(|value| NamedArg { name: None, value })
+                            .collect();
+                        return self.check_choice_init(cname, name, &named, &expr.span);
+                    }
+                }
                 let tt = self.check_expr(target);
                 if let Type::List(elem) = tt {
                     if name == "add" {
@@ -1260,9 +1402,175 @@ impl Checker {
             | StmtKind::Link(_)
             | StmtKind::External { .. }
             | StmtKind::Group { .. }
+            | StmtKind::Choice { .. }
             | StmtKind::Fn { .. }
             | StmtKind::Test { .. }
             | StmtKind::Fuzz { .. } => {}
+            StmtKind::Require(cond) => {
+                if !self.in_fn {
+                    self.diags.push(
+                        Diagnostic::error(
+                            stmt.span.clone(),
+                            "'require' can only be used inside a function",
+                        )
+                        .with_hint("Place 'require <condition>' at the top of a 'to' function."),
+                    );
+                }
+                let ct = self.check_expr(cond);
+                if ct != Type::Bool {
+                    self.diags.push(Diagnostic::error(
+                        cond.span.clone(),
+                        format!("'require' condition must be bool, got {}", ct.display_name()),
+                    ));
+                }
+            }
+            StmtKind::Ensure(cond) => {
+                if !self.in_fn {
+                    self.diags.push(
+                        Diagnostic::error(
+                            stmt.span.clone(),
+                            "'ensure' can only be used inside a function",
+                        )
+                        .with_hint("Place 'ensure <condition>' inside a 'to' function to check its return value."),
+                    );
+                }
+                self.push_scope();
+                if self.current_ret != Type::Void {
+                    self.define_var("result".to_string(), self.current_ret.clone(), true, false);
+                }
+                let ct = self.check_expr(cond);
+                self.pop_scope();
+                if ct != Type::Bool {
+                    self.diags.push(Diagnostic::error(
+                        cond.span.clone(),
+                        format!("'ensure' condition must be bool, got {}", ct.display_name()),
+                    ));
+                }
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let st = self.check_expr(scrutinee);
+                let Type::Group(cname) = st else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            scrutinee.span.clone(),
+                            format!("'match' expects a choice value, got {}", st.display_name()),
+                        )
+                        .with_hint("Define a tagged enum with 'choice Name:' and match on its values."),
+                    );
+                    for arm in arms {
+                        self.push_scope();
+                        for s in &arm.body {
+                            self.check_stmt(s);
+                        }
+                        self.pop_scope();
+                    }
+                    return;
+                };
+                let Some(variants) = self.choices.get(&cname).cloned() else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            scrutinee.span.clone(),
+                            format!("'{cname}' is not a 'choice' type and cannot be matched"),
+                        )
+                        .with_hint("Use 'match' with types declared using 'choice'."),
+                    );
+                    for arm in arms {
+                        self.push_scope();
+                        for s in &arm.body {
+                            self.check_stmt(s);
+                        }
+                        self.pop_scope();
+                    }
+                    return;
+                };
+
+                let mut covered: HashSet<String> = HashSet::new();
+                let mut has_wildcard = false;
+                for arm in arms {
+                    self.push_scope();
+                    match &arm.pattern {
+                        MatchPattern::Wildcard => {
+                            has_wildcard = true;
+                        }
+                        MatchPattern::Variant { name: vname, bindings } => {
+                            if let Some(variant) = variants.iter().find(|v| &v.name == vname) {
+                                if !covered.insert(vname.clone()) {
+                                    self.diags.push(Diagnostic::error(
+                                        arm.span.clone(),
+                                        format!("duplicate match arm for variant '{vname}' in choice '{cname}'"),
+                                    ));
+                                }
+                                if bindings.len() != variant.fields.len() {
+                                    self.diags.push(Diagnostic::error(
+                                        arm.span.clone(),
+                                        format!(
+                                            "variant '{cname}.{vname}' has {} payload field(s), but arm binds {}",
+                                            variant.fields.len(),
+                                            bindings.len()
+                                        ),
+                                    ));
+                                }
+                                for (idx, bname) in bindings.iter().enumerate() {
+                                    if let Some(f) = variant.fields.get(idx) {
+                                        self.define_var(bname.clone(), f.ty.clone(), false, false);
+                                    }
+                                }
+                            } else {
+                                let refs: Vec<&str> = variants.iter().map(|v| v.name.as_str()).collect();
+                                let mut diag = Diagnostic::error(
+                                    arm.span.clone(),
+                                    format!("choice '{cname}' has no variant '{vname}'"),
+                                );
+                                if let Some(sugg) = closest_match(vname, refs) {
+                                    diag = diag.with_hint(format!("Did you mean '{sugg}'?"));
+                                }
+                                self.diags.push(diag);
+                            }
+                        }
+                    }
+                    for s in &arm.body {
+                        self.check_stmt(s);
+                    }
+                    self.pop_scope();
+                }
+
+                if !has_wildcard {
+                    let missing: Vec<&crate::ast::ChoiceVariant> = variants
+                        .iter()
+                        .filter(|v| !covered.contains(&v.name))
+                        .collect();
+                    if !missing.is_empty() {
+                        let missing_names = missing
+                            .iter()
+                            .map(|v| v.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let first = missing[0];
+                        let example_arm = if first.fields.is_empty() {
+                            format!("{} ->", first.name)
+                        } else {
+                            let names = first
+                                .fields
+                                .iter()
+                                .map(|f| f.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("{}({names}) ->", first.name)
+                        };
+                        self.diags.push(
+                            Diagnostic::error(
+                                stmt.span.clone(),
+                                format!(
+                                    "non-exhaustive 'match' on choice '{cname}': missing variant(s): {missing_names}"
+                                ),
+                            )
+                            .with_hint(format!(
+                                "Add a '{example_arm}' arm or a '_ ->' fallback to handle all cases."
+                            )),
+                        );
+                    }
+                }
+            }
             StmtKind::Let { name, is_const, annotation, value } => {
                 if *is_const && !self.in_fn && !self.in_verify && self.consts.contains_key(name) {
                     let vt = self.check_expr(value);
@@ -1806,8 +2114,34 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
     for stmt in &program.statements {
         match &stmt.kind {
             StmtKind::Group { name, derives, fields } => {
-                c.groups.insert(name.clone(), fields.clone());
-                c.group_derives.insert(name.clone(), derives.clone());
+                if c.choices.contains_key(name) {
+                    c.diags.push(Diagnostic::error(
+                        stmt.span.clone(),
+                        format!("name '{name}' is already defined as a choice"),
+                    ));
+                } else {
+                    c.groups.insert(name.clone(), fields.clone());
+                    c.group_derives.insert(name.clone(), derives.clone());
+                }
+            }
+            StmtKind::Choice { name, variants } => {
+                if c.groups.contains_key(name) {
+                    c.diags.push(Diagnostic::error(
+                        stmt.span.clone(),
+                        format!("name '{name}' is already defined as a group"),
+                    ));
+                } else {
+                    let mut seen_v: HashSet<String> = HashSet::new();
+                    for v in variants {
+                        if !seen_v.insert(v.name.clone()) {
+                            c.diags.push(Diagnostic::error(
+                                v.span.clone(),
+                                format!("duplicate variant '{}' in choice '{name}'", v.name),
+                            ));
+                        }
+                    }
+                    c.choices.insert(name.clone(), variants.clone());
+                }
             }
             StmtKind::Fn { name, params, return_type, effects, can_fail, .. } => {
                 c.fns.insert(
@@ -1845,6 +2179,17 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
     for (_, fields) in all_groups {
         for f in fields {
             c.validate_type_exists(&f.ty, &f.span);
+        }
+    }
+
+    // Validate choice variant payload types.
+    let all_choices: Vec<(String, Vec<ChoiceVariant>)> =
+        c.choices.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    for (_, variants) in all_choices {
+        for v in variants {
+            for f in v.fields {
+                c.validate_type_exists(&f.ty, &f.span);
+            }
         }
     }
 
@@ -1895,6 +2240,7 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
             stmt.kind,
             StmtKind::Fn { .. }
                 | StmtKind::Group { .. }
+                | StmtKind::Choice { .. }
                 | StmtKind::External { .. }
                 | StmtKind::Link(_)
                 | StmtKind::Use(_)

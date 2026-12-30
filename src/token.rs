@@ -92,6 +92,10 @@ pub enum TokenKind {
     Expect,
     Parallel,
     Task,
+    Choice,
+    Match,
+    Require,
+    Ensure,
 
     // Built-in type names
     TypeName(String),
@@ -180,6 +184,10 @@ impl TokenKind {
             TokenKind::Expect => "'expect'".to_string(),
             TokenKind::Parallel => "'parallel'".to_string(),
             TokenKind::Task => "'task'".to_string(),
+            TokenKind::Choice => "'choice'".to_string(),
+            TokenKind::Match => "'match'".to_string(),
+            TokenKind::Require => "'require'".to_string(),
+            TokenKind::Ensure => "'ensure'".to_string(),
             TokenKind::TypeName(s) => format!("type '{s}'"),
             TokenKind::Plus => "'+'".to_string(),
             TokenKind::Minus => "'-'".to_string(),

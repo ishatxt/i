@@ -7,6 +7,7 @@ mod formatter;
 mod lexer;
 mod parser;
 mod pkg;
+mod repl;
 mod resolver;
 mod runtime_ir;
 mod stdlib;

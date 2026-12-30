@@ -47,6 +47,10 @@ fn lookup_keyword(word: &str) -> Option<TokenKind> {
         "expect" => Some(TokenKind::Expect),
         "parallel" => Some(TokenKind::Parallel),
         "task" => Some(TokenKind::Task),
+        "choice" => Some(TokenKind::Choice),
+        "match" => Some(TokenKind::Match),
+        "require" => Some(TokenKind::Require),
+        "ensure" => Some(TokenKind::Ensure),
         "int8" | "int16" | "int32" | "int64" | "uint8" | "uint32" | "uint64" | "float32"
         | "float64" | "bool" | "str" | "void" => Some(TokenKind::TypeName(word.to_string())),
         _ => None,

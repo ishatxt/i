@@ -41,8 +41,8 @@ jobs:
           ./target/release/i check examples/showcase.i
           ./target/release/i check examples/wasm_math.i
           ./target/release/i check examples/v2_ai_era.i --json
-          ./target/release/i check examples/v2_ai_era.i --json
           ./target/release/i check examples/v4_blood_level.i --json
+          ./target/release/i check examples/v5_road_to_blood.i --json
 
       - name: Run examples/hello.i
         run: ./target/release/i run examples/hello.i
@@ -68,14 +68,26 @@ jobs:
       - name: Run examples/v4_blood_level.i
         run: ./target/release/i run examples/v4_blood_level.i
 
+      - name: Run examples/v5_road_to_blood.i
+        run: ./target/release/i run examples/v5_road_to_blood.i
+
       - name: Run built-in tests on examples/v2_ai_era.i
         run: ./target/release/i test examples/v2_ai_era.i
 
       - name: Run built-in tests on examples/v4_blood_level.i
         run: ./target/release/i test examples/v4_blood_level.i
 
+      - name: Run built-in tests on examples/v5_road_to_blood.i
+        run: ./target/release/i test examples/v5_road_to_blood.i
+
       - name: Run built-in fuzzer on examples/v2_ai_era.i
         run: ./target/release/i fuzz examples/v2_ai_era.i --runs 200
+
+      - name: Run built-in fuzzer on examples/v5_road_to_blood.i
+        run: ./target/release/i fuzz examples/v5_road_to_blood.i --runs 200
+
+      - name: Smoke test i repl
+        run: printf 'say 2 + 2\n:quit\n' | ./target/release/i repl
 
       - name: Print AI specification with i prompt
         run: ./target/release/i prompt

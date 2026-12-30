@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, DeriveTrait, Expr, ExprKind, FuzzParam, GroupField,
-    InterpPart, MockKind, Program, RepeatKind, Stmt, StmtKind, TaskStmt, Type, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, ChoiceVariant, DeriveTrait, Expr, ExprKind, FuzzParam,
+    GroupField, InterpPart, MatchPattern, MockKind, NamedArg, Program, RepeatKind, Stmt, StmtKind,
+    TaskStmt, Type, UnaryOp,
 };
 use crate::runtime_ir;
 use crate::stdlib::{lookup_builtin, printf_spec, BuiltinKind, RuntimeDecls};
@@ -74,6 +75,11 @@ fn stmts_have_mock(stmts: &[Stmt], target: MockKind) -> bool {
                     return true;
                 }
             }
+            StmtKind::Match { arms, .. } => {
+                if arms.iter().any(|arm| stmts_have_mock(&arm.body, target)) {
+                    return true;
+                }
+            }
             _ => {}
         }
     }
@@ -98,11 +104,15 @@ struct Emitter {
     loop_stack: Vec<LoopTarget>,
     groups: HashMap<String, Vec<GroupField>>,
     group_derives: HashMap<String, Vec<DeriveTrait>>,
+    choices: HashMap<String, Vec<ChoiceVariant>>,
     emitted_eq: HashSet<String>,
     emitted_show: HashSet<String>,
     emitted_json: HashSet<String>,
     fn_sigs: HashMap<String, (Vec<Type>, Type, bool)>,
     current_ret: Type,
+    current_fn_name: String,
+    fn_ensures: Vec<(Expr, usize)>,
+    contracts_enabled: bool,
     in_main: bool,
     in_can_fail: bool,
     test_ctx: TestContext,
@@ -127,7 +137,7 @@ struct Emitter {
 }
 
 impl Emitter {
-    fn new(target_windows: bool) -> Self {
+    fn new(target_windows: bool, contracts_enabled: bool) -> Self {
         Self {
             reg_id: 0,
             lbl_id: 0,
@@ -146,11 +156,15 @@ impl Emitter {
             loop_stack: Vec::new(),
             groups: HashMap::new(),
             group_derives: HashMap::new(),
+            choices: HashMap::new(),
             emitted_eq: HashSet::new(),
             emitted_show: HashSet::new(),
             emitted_json: HashSet::new(),
             fn_sigs: HashMap::new(),
             current_ret: Type::Int32,
+            current_fn_name: String::new(),
+            fn_ensures: Vec::new(),
+            contracts_enabled,
             in_main: true,
             in_can_fail: false,
             test_ctx: TestContext::None,
@@ -173,6 +187,234 @@ impl Emitter {
             task_count: 0,
             str_cache: HashMap::new(),
         }
+    }
+
+    fn llvm_type_align_rec(&self, ty: &Type, depth: usize) -> i64 {
+        if depth > 16 {
+            return 8;
+        }
+        match ty {
+            Type::Void | Type::Bool | Type::Int8 | Type::UInt8 => 1,
+            Type::Int16 => 2,
+            Type::Int32 | Type::UInt32 | Type::Float32 => 4,
+            Type::Int64
+            | Type::UInt64
+            | Type::Float64
+            | Type::Str
+            | Type::RawPtr
+            | Type::Ptr(_)
+            | Type::Mem
+            | Type::List(_) => 8,
+            Type::Group(name) => {
+                if let Some(fields) = self.groups.get(name) {
+                    fields
+                        .iter()
+                        .map(|f| self.llvm_type_align_rec(&f.ty, depth + 1))
+                        .max()
+                        .unwrap_or(1)
+                } else if self.choices.contains_key(name) {
+                    4
+                } else {
+                    8
+                }
+            }
+        }
+    }
+
+    fn llvm_type_bytes_rec(&self, ty: &Type, depth: usize) -> i64 {
+        if depth > 16 {
+            return 8;
+        }
+        match ty {
+            Type::Void => 0,
+            Type::Bool | Type::Int8 | Type::UInt8 => 1,
+            Type::Int16 => 2,
+            Type::Int32 | Type::UInt32 | Type::Float32 => 4,
+            Type::Int64
+            | Type::UInt64
+            | Type::Float64
+            | Type::Str
+            | Type::RawPtr
+            | Type::Ptr(_)
+            | Type::Mem => 8,
+            Type::List(_) => 24,
+            Type::Group(name) => {
+                if let Some(fields) = self.groups.get(name) {
+                    let mut size = 0i64;
+                    let mut max_align = 1i64;
+                    for f in fields {
+                        let fs = self.llvm_type_bytes_rec(&f.ty, depth + 1);
+                        let align = self.llvm_type_align_rec(&f.ty, depth + 1);
+                        if align > max_align {
+                            max_align = align;
+                        }
+                        if align > 1 && size % align != 0 {
+                            size += align - (size % align);
+                        }
+                        size += fs;
+                    }
+                    if max_align > 1 && size % max_align != 0 {
+                        size += max_align - (size % max_align);
+                    }
+                    size
+                } else if let Some(variants) = self.choices.get(name) {
+                    let max_payload = self.choice_payload_bytes_rec(variants, depth + 1);
+                    if max_payload == 0 {
+                        4
+                    } else {
+                        4 + max_payload
+                    }
+                } else {
+                    8
+                }
+            }
+        }
+    }
+
+    fn llvm_type_bytes(&self, ty: &Type) -> i64 {
+        self.llvm_type_bytes_rec(ty, 0)
+    }
+
+    fn variant_field_offset(&self, fields: &[GroupField], target_idx: usize) -> i64 {
+        let mut offset = 0i64;
+        for (i, f) in fields.iter().enumerate() {
+            let align = self.llvm_type_align_rec(&f.ty, 0);
+            if align > 1 && offset % align != 0 {
+                offset += align - (offset % align);
+            }
+            if i == target_idx {
+                return offset;
+            }
+            offset += self.llvm_type_bytes_rec(&f.ty, 0);
+        }
+        offset
+    }
+
+    fn variant_payload_bytes_rec(&self, fields: &[GroupField], depth: usize) -> i64 {
+        let mut size = 0i64;
+        for f in fields {
+            let align = self.llvm_type_align_rec(&f.ty, depth);
+            if align > 1 && size % align != 0 {
+                size += align - (size % align);
+            }
+            size += self.llvm_type_bytes_rec(&f.ty, depth);
+        }
+        size
+    }
+
+    fn choice_payload_bytes_rec(&self, variants: &[ChoiceVariant], depth: usize) -> i64 {
+        variants
+            .iter()
+            .map(|v| self.variant_payload_bytes_rec(&v.fields, depth))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn choice_payload_bytes(&self, variants: &[ChoiceVariant]) -> i64 {
+        self.choice_payload_bytes_rec(variants, 0)
+    }
+
+    fn emit_choice_init(&mut self, cname: &str, vname: &str, args: &[NamedArg]) -> (String, Type) {
+        let sty = format!("%struct.{cname}");
+        let slot = self.alloc_entry(&sty);
+        self.emit(format!("store {sty} zeroinitializer, ptr {slot}"));
+        let Some(variants) = self.choices.get(cname).cloned() else {
+            let out = self.next_reg();
+            self.emit(format!("{out} = load {sty}, ptr {slot}"));
+            return (out, Type::Group(cname.to_string()));
+        };
+        let Some((tag_idx, variant)) = variants.iter().enumerate().find(|(_, v)| v.name == vname) else {
+            let out = self.next_reg();
+            self.emit(format!("{out} = load {sty}, ptr {slot}"));
+            return (out, Type::Group(cname.to_string()));
+        };
+        let tag_p = self.next_reg();
+        self.emit(format!("{tag_p} = getelementptr inbounds {sty}, ptr {slot}, i32 0, i32 0"));
+        self.emit(format!("store i32 {tag_idx}, ptr {tag_p}"));
+
+        if !variant.fields.is_empty() && !args.is_empty() {
+            let payload_base = self.next_reg();
+            self.emit(format!("{payload_base} = getelementptr inbounds {sty}, ptr {slot}, i32 0, i32 1"));
+            for (idx, arg) in args.iter().enumerate() {
+                let (v, vt) = self.emit_expr(&arg.value);
+                let fi = match &arg.name {
+                    Some(n) => variant.fields.iter().position(|f| &f.name == n),
+                    None => Some(idx),
+                };
+                if let Some(fi) = fi {
+                    if let Some(field) = variant.fields.get(fi) {
+                        let cv = self.coerce(v, &vt, &field.ty);
+                        let offset = self.variant_field_offset(&variant.fields, fi);
+                        let fp = self.next_reg();
+                        self.emit(format!("{fp} = getelementptr inbounds i8, ptr {payload_base}, i64 {offset}"));
+                        self.emit(format!("store {} {cv}, ptr {fp}, align 1", field.ty.llvm_name()));
+                    }
+                }
+            }
+        }
+
+        let out = self.next_reg();
+        self.emit(format!("{out} = load {sty}, ptr {slot}"));
+        (out, Type::Group(cname.to_string()))
+    }
+
+    fn emit_contract_check(&mut self, kind: &str, cond: &Expr, line: usize) {
+        if !self.contracts_enabled {
+            return;
+        }
+        let (cv, _) = self.emit_expr(cond);
+        let ok_lbl = self.next_lbl("contract.ok");
+        let fail_lbl = self.next_lbl("contract.fail");
+        self.emit_cond_br(&cv, &ok_lbl, &fail_lbl);
+
+        self.start_block(&fail_lbl);
+        self.free_mem_from_depth(0);
+        self.exit_mocks_from_depth(0);
+        self.decls.declare_printf();
+        self.decls.declare_exit();
+        let fn_name = if self.current_fn_name.is_empty() {
+            "<main>".to_string()
+        } else {
+            self.current_fn_name.clone()
+        };
+        let msg = format!("contract violation ({kind}) in '{fn_name}' at line {line}\n");
+        let fmt = self.str_ptr(&msg);
+        let c = self.next_reg();
+        self.emit(format!("{c} = call i32 (ptr, ...) @printf(ptr {fmt})"));
+        self.emit("call void @exit(i32 1)");
+        self.emit("unreachable");
+        self.terminated = true;
+
+        self.start_block(&ok_lbl);
+    }
+
+    fn emit_all_ensures(&mut self, ret_val: Option<(&str, &Type)>) {
+        if !self.contracts_enabled || self.fn_ensures.is_empty() {
+            return;
+        }
+        let ensures = self.fn_ensures.clone();
+        self.push_scope();
+        if self.current_ret != Type::Void {
+            let cur_ret = self.current_ret.clone();
+            let slot = self.alloc_entry(&cur_ret.llvm_name());
+            if let Some((vr, vt)) = ret_val {
+                let cv = self.coerce(vr.to_string(), vt, &cur_ret);
+                self.emit(format!("store {} {cv}, ptr {slot}", cur_ret.llvm_name()));
+            } else {
+                self.emit(format!(
+                    "store {} {}, ptr {slot}",
+                    cur_ret.llvm_name(),
+                    Self::zero_value(&cur_ret)
+                ));
+            }
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert("result".to_string(), Slot { ptr: slot, ty: cur_ret });
+            }
+        }
+        for (cond, line) in ensures {
+            self.emit_contract_check("ensure", &cond, line);
+        }
+        self.pop_scope();
     }
 
     fn fallible_ret_llvm(ret: &Type) -> String {
@@ -1359,7 +1601,7 @@ impl Emitter {
             ExprKind::Null => ("null".to_string(), Type::RawPtr),
             ExprKind::Str(s) => (self.str_ptr(s), Type::Str),
             ExprKind::Interp(parts) => (self.emit_interp_to_str(parts), Type::Str),
-            ExprKind::Sizeof(ty) => (ty.byte_size(&self.groups).to_string(), Type::Int64),
+            ExprKind::Sizeof(ty) => (self.llvm_type_bytes(ty).to_string(), Type::Int64),
             ExprKind::Ident(name) | ExprKind::Move(name) => {
                 if let Some(slot) = self.lookup(name) {
                     let r = self.next_reg();
@@ -1515,7 +1757,15 @@ impl Emitter {
                     ("0".to_string(), Type::Int64)
                 }
             }
+            ExprKind::ChoiceInit { choice_name, variant, args } => {
+                self.emit_choice_init(choice_name, variant, args)
+            }
             ExprKind::Field { target, field } => {
+                if let ExprKind::Ident(cname) = &target.kind {
+                    if self.lookup(cname).is_none() && self.choices.contains_key(cname) {
+                        return self.emit_choice_init(cname, field, &[]);
+                    }
+                }
                 let (t_val, t_ty) = self.emit_expr_or_slot(target);
                 match t_ty {
                     Type::List(_) if field == "len" => {
@@ -1552,6 +1802,16 @@ impl Emitter {
                 }
             }
             ExprKind::Method { target, name, args } => {
+                if let ExprKind::Ident(cname) = &target.kind {
+                    if self.lookup(cname).is_none() && self.choices.contains_key(cname) {
+                        let named: Vec<NamedArg> = args
+                            .iter()
+                            .cloned()
+                            .map(|value| NamedArg { name: None, value })
+                            .collect();
+                        return self.emit_choice_init(cname, name, &named);
+                    }
+                }
                 if let Some((list_slot, Type::List(elem), _)) = self.emit_lvalue_ptr(target) {
                     if name == "add" && !args.is_empty() {
                         let (v, t) = self.emit_expr(&args[0]);
@@ -2004,9 +2264,110 @@ impl Emitter {
             | StmtKind::Link(_)
             | StmtKind::External { .. }
             | StmtKind::Group { .. }
+            | StmtKind::Choice { .. }
+            | StmtKind::Ensure(_)
             | StmtKind::Fn { .. }
             | StmtKind::Test { .. }
             | StmtKind::Fuzz { .. } => {}
+            StmtKind::Require(cond) => {
+                self.emit_contract_check("require", cond, stmt.span.line);
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let (s_val, s_ty) = self.emit_expr(scrutinee);
+                let Type::Group(cname) = s_ty else {
+                    return;
+                };
+                let Some(variants) = self.choices.get(&cname).cloned() else {
+                    return;
+                };
+                let sty = format!("%struct.{cname}");
+                let mslot = self.alloc_entry(&sty);
+                self.emit(format!("store {sty} {s_val}, ptr {mslot}"));
+                let tag_p = self.next_reg();
+                let tag_v = self.next_reg();
+                self.emit(format!("{tag_p} = getelementptr inbounds {sty}, ptr {mslot}, i32 0, i32 0"));
+                self.emit(format!("{tag_v} = load i32, ptr {tag_p}"));
+
+                let end_lbl = self.next_lbl("match.end");
+                let mut arm_lbls: Vec<String> = Vec::with_capacity(arms.len());
+                let mut switch_cases: Vec<(usize, String)> = Vec::new();
+                let mut default_lbl: Option<String> = None;
+
+                for arm in arms {
+                    let lbl = self.next_lbl("match.arm");
+                    match &arm.pattern {
+                        MatchPattern::Wildcard => {
+                            if default_lbl.is_none() {
+                                default_lbl = Some(lbl.clone());
+                            }
+                        }
+                        MatchPattern::Variant { name: vname, .. } => {
+                            if let Some(tag_idx) = variants.iter().position(|v| &v.name == vname) {
+                                switch_cases.push((tag_idx, lbl.clone()));
+                            }
+                        }
+                    }
+                    arm_lbls.push(lbl);
+                }
+
+                let has_explicit_default = default_lbl.is_some();
+                let def_lbl = default_lbl.unwrap_or_else(|| self.next_lbl("match.unreachable"));
+                let mut sw = format!("switch i32 {tag_v}, label %{def_lbl} [");
+                for (tag_idx, lbl) in &switch_cases {
+                    sw.push_str(&format!(" i32 {tag_idx}, label %{lbl}"));
+                }
+                sw.push_str(" ]");
+                self.emit(sw);
+                self.terminated = true;
+
+                for (arm, lbl) in arms.iter().zip(arm_lbls.iter()) {
+                    self.start_block(lbl);
+                    self.push_scope();
+                    if let MatchPattern::Variant { name: vname, bindings } = &arm.pattern {
+                        if let Some(variant) = variants.iter().find(|v| &v.name == vname) {
+                            if !variant.fields.is_empty() && !bindings.is_empty() {
+                                let payload_base = self.next_reg();
+                                self.emit(format!(
+                                    "{payload_base} = getelementptr inbounds {sty}, ptr {mslot}, i32 0, i32 1"
+                                ));
+                                for (fi, bname) in bindings.iter().enumerate() {
+                                    if let Some(field) = variant.fields.get(fi) {
+                                        let offset = self.variant_field_offset(&variant.fields, fi);
+                                        let fp = self.next_reg();
+                                        let fv = self.next_reg();
+                                        let fty_llvm = field.ty.llvm_name();
+                                        self.emit(format!(
+                                            "{fp} = getelementptr inbounds i8, ptr {payload_base}, i64 {offset}"
+                                        ));
+                                        self.emit(format!("{fv} = load {fty_llvm}, ptr {fp}, align 1"));
+                                        let bslot = self.alloc_entry(&fty_llvm);
+                                        self.emit(format!("store {fty_llvm} {fv}, ptr {bslot}"));
+                                        if let Some(scope) = self.scopes.last_mut() {
+                                            scope.insert(
+                                                bname.clone(),
+                                                Slot { ptr: bslot, ty: field.ty.clone() },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for s in &arm.body {
+                        self.emit_stmt(s);
+                    }
+                    self.pop_scope();
+                    self.emit_br(&end_lbl);
+                }
+
+                if !has_explicit_default {
+                    self.start_block(&def_lbl);
+                    self.emit("unreachable");
+                    self.terminated = true;
+                }
+
+                self.start_block(&end_lbl);
+            }
             StmtKind::Let { name, is_const, annotation, value } => {
                 let (v, vt) = self.emit_expr(value);
                 let ty = annotation.clone().unwrap_or_else(|| vt.clone());
@@ -2150,15 +2511,23 @@ impl Emitter {
                 self.start_block(&ok_lbl);
             }
             StmtKind::Give(opt) => {
-                // Evaluate return expression BEFORE freeing any scoped memory blocks!
+                // Evaluate return expression and run `ensure` checks BEFORE freeing scoped memory!
                 let ret_line = if self.in_can_fail {
                     let cur_ret = self.current_ret.clone();
                     let packed = match opt {
                         Some(e) => {
                             let (v, t) = self.emit_expr(e);
+                            if !self.in_main && self.test_ctx == TestContext::None {
+                                self.emit_all_ensures(Some((&v, &t)));
+                            }
                             self.emit_pack_ok(&cur_ret, Some((&v, &t)))
                         }
-                        None => self.emit_pack_ok(&cur_ret, None),
+                        None => {
+                            if !self.in_main && self.test_ctx == TestContext::None {
+                                self.emit_all_ensures(None);
+                            }
+                            self.emit_pack_ok(&cur_ret, None)
+                        }
                     };
                     format!("ret {} {packed}", Self::fallible_ret_llvm(&cur_ret))
                 } else if self.test_ctx != TestContext::None {
@@ -2168,12 +2537,17 @@ impl Emitter {
                         Some(e) => {
                             let (v, t) = self.emit_expr(e);
                             let cv = self.coerce(v, &t, &self.current_ret.clone());
-                            format!("ret {} {cv}", self.current_ret.llvm_name())
+                            let cur_ret = self.current_ret.clone();
+                            if !self.in_main {
+                                self.emit_all_ensures(Some((&cv, &cur_ret)));
+                            }
+                            format!("ret {} {cv}", cur_ret.llvm_name())
                         }
                         None => {
                             if self.in_main {
                                 "ret i32 0".to_string()
                             } else {
+                                self.emit_all_ensures(None);
                                 "ret void".to_string()
                             }
                         }
@@ -2833,6 +3207,8 @@ entry:
         self.lbl_id = 0;
         self.terminated = false;
         self.current_ret = Type::Int32;
+        self.current_fn_name.clear();
+        self.fn_ensures.clear();
         self.in_main = true;
         self.in_can_fail = false;
         self.test_ctx = TestContext::None;
@@ -2914,6 +3290,8 @@ entry:
         self.lbl_id = 0;
         self.terminated = false;
         self.current_ret = Type::Int32;
+        self.current_fn_name.clear();
+        self.fn_ensures.clear();
         self.in_main = true;
         self.in_can_fail = false;
         self.test_ctx = TestContext::None;
@@ -3049,24 +3427,36 @@ entry:
 }
 
 pub fn emit_llvm_ir(program: &Program) -> String {
-    emit_llvm_ir_for_target(program, CompileMode::Normal, cfg!(windows))
+    emit_llvm_ir_with_options(program, CompileMode::Normal, cfg!(windows), true)
 }
 
 pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
-    emit_llvm_ir_for_target(program, mode, cfg!(windows))
+    emit_llvm_ir_with_options(program, mode, cfg!(windows), true)
 }
 
 pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_windows: bool) -> String {
-    let mut em = Emitter::new(target_windows);
+    emit_llvm_ir_with_options(program, mode, target_windows, true)
+}
+
+pub fn emit_llvm_ir_with_options(
+    program: &Program,
+    mode: CompileMode,
+    target_windows: bool,
+    contracts_enabled: bool,
+) -> String {
+    let mut em = Emitter::new(target_windows, contracts_enabled);
     em.uses_mock_files = stmts_have_mock(&program.statements, MockKind::Files);
     em.uses_mock_io = stmts_have_mock(&program.statements, MockKind::Io);
 
-    // Pass 1: register groups, functions, externals, and top-level const globals.
+    // Pass 1: register groups, choices, functions, externals, and top-level const globals.
     for stmt in &program.statements {
         match &stmt.kind {
             StmtKind::Group { name, derives, fields } => {
                 em.groups.insert(name.clone(), fields.clone());
                 em.group_derives.insert(name.clone(), derives.clone());
+            }
+            StmtKind::Choice { name, variants } => {
+                em.choices.insert(name.clone(), variants.clone());
             }
             StmtKind::Fn { name, params, return_type, can_fail, .. } => {
                 em.fn_sigs.insert(
@@ -3105,6 +3495,14 @@ pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_wind
             em.lbl_id = 0;
             em.terminated = false;
             em.current_ret = return_type.clone();
+            em.current_fn_name = name.clone();
+            em.fn_ensures = body
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    StmtKind::Ensure(cond) => Some((cond.clone(), s.span.line)),
+                    _ => None,
+                })
+                .collect();
             em.in_main = false;
             em.in_can_fail = *can_fail;
             em.test_ctx = TestContext::None;
@@ -3131,6 +3529,7 @@ pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_wind
                 em.emit_stmt(s);
             }
             if !em.terminated {
+                em.emit_all_ensures(None);
                 em.free_mem_from_depth(0);
                 em.exit_mocks_from_depth(0);
                 let fallback = if *can_fail {
@@ -3171,6 +3570,8 @@ pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_wind
                     em.lbl_id = 0;
                     em.terminated = false;
                     em.current_ret = Type::Bool;
+                    em.current_fn_name.clear();
+                    em.fn_ensures.clear();
                     em.in_main = false;
                     em.in_can_fail = false;
                     em.test_ctx = TestContext::Test;
@@ -3206,6 +3607,8 @@ pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_wind
                     em.lbl_id = 0;
                     em.terminated = false;
                     em.current_ret = Type::Bool;
+                    em.current_fn_name.clear();
+                    em.fn_ensures.clear();
                     em.in_main = false;
                     em.in_can_fail = false;
                     em.test_ctx = TestContext::FuzzBody;
@@ -3248,6 +3651,7 @@ pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_wind
                     stmt.kind,
                     StmtKind::Fn { .. }
                         | StmtKind::Group { .. }
+                        | StmtKind::Choice { .. }
                         | StmtKind::External { .. }
                         | StmtKind::Link(_)
                         | StmtKind::Use(_)
@@ -3261,6 +3665,8 @@ pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_wind
                 em.lbl_id = 0;
                 em.terminated = false;
                 em.current_ret = Type::Int32;
+                em.current_fn_name.clear();
+                em.fn_ensures.clear();
                 em.in_main = true;
                 em.in_can_fail = false;
                 em.test_ctx = TestContext::None;
@@ -3276,6 +3682,7 @@ pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_wind
                         stmt.kind,
                         StmtKind::Fn { .. }
                             | StmtKind::Group { .. }
+                            | StmtKind::Choice { .. }
                             | StmtKind::External { .. }
                             | StmtKind::Link(_)
                             | StmtKind::Use(_)
@@ -3361,7 +3768,7 @@ pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_wind
     // Assemble full module text.
     let mut out = String::new();
     let _ = writeln!(out, "; ModuleID = \"i_lang_module\"");
-    let _ = writeln!(out, "; Generated by I Programming Language v4.0.0 (opaque pointers)");
+    let _ = writeln!(out, "; Generated by I Programming Language v5.0.0 (opaque pointers)");
     if mode == CompileMode::Wasm {
         let _ = writeln!(out, "target triple = \"wasm32-unknown-unknown\"");
     }
@@ -3382,10 +3789,27 @@ pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_wind
             let _ = writeln!(out, "%struct.{gname} = type {{ {ftypes} }}");
         }
     }
+    let mut choice_names: Vec<String> = em.choices.keys().cloned().collect();
+    choice_names.sort();
+    for cname in choice_names {
+        if let Some(variants) = em.choices.get(&cname) {
+            let max_bytes = em.choice_payload_bytes(variants);
+            if max_bytes == 0 {
+                let _ = writeln!(out, "%struct.{cname} = type {{ i32 }}");
+            } else {
+                let _ = writeln!(out, "%struct.{cname} = type {{ i32, [{max_bytes} x i8] }}");
+            }
+        }
+    }
     for t in &em.extra_types {
         let _ = writeln!(out, "{t}");
     }
-    if em.uses_list || em.uses_split || !em.groups.is_empty() || !em.extra_types.is_empty() {
+    if em.uses_list
+        || em.uses_split
+        || !em.groups.is_empty()
+        || !em.choices.is_empty()
+        || !em.extra_types.is_empty()
+    {
         let _ = writeln!(out);
     }
 
@@ -3399,7 +3823,7 @@ pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_wind
         let _ = writeln!(out);
     }
 
-    // Emit self-contained v4.0.0 runtime IR blocks on demand.
+    // Emit self-contained v5.0.0 runtime IR blocks on demand.
     if need_strdup {
         out.push_str(runtime_ir::STRDUP_IR);
         let _ = writeln!(out);
