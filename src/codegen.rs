@@ -3426,6 +3426,7 @@ entry:
     }
 }
 
+#[allow(dead_code)]
 pub fn emit_llvm_ir(program: &Program) -> String {
     emit_llvm_ir_with_options(program, CompileMode::Normal, cfg!(windows), true)
 }
@@ -3434,6 +3435,7 @@ pub fn emit_llvm_ir_with_mode(program: &Program, mode: CompileMode) -> String {
     emit_llvm_ir_with_options(program, mode, cfg!(windows), true)
 }
 
+#[allow(dead_code)]
 pub fn emit_llvm_ir_for_target(program: &Program, mode: CompileMode, target_windows: bool) -> String {
     emit_llvm_ir_with_options(program, mode, target_windows, true)
 }

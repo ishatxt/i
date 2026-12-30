@@ -233,6 +233,7 @@ impl MockKind {
         }
     }
 
+    #[allow(dead_code)]
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Files => "files",

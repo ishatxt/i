@@ -619,7 +619,7 @@ test \"mocks and stdlib\":
     parts = split(\"x,y,z\", \",\")
     expect parts.len == 3
     expect match_pattern(\"v4.0.0\", \"^v4.*0$\")
-    v = json_get(\"{\\\"k\\\":\\\"val\\\"}\", \"k\") or \"\"
+    v = json_get(\"\\{\\\"k\\\":\\\"val\\\"\\}\", \"k\") or \"\"
     expect v == \"val\"
 ";
     let prog = check_source(src).expect("mocks + stdlib should typecheck");

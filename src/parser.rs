@@ -143,10 +143,17 @@ impl<'a> Parser<'a> {
         let mut body = Vec::new();
         self.skip_newlines();
         while !self.is_eof() && !matches!(self.peek(0).kind, TokenKind::Dedent) {
+            let before = self.pos;
             if let Some(stmt) = self.parse_stmt() {
                 body.push(stmt);
             } else {
                 self.sync_line();
+            }
+            if self.pos == before
+                && !self.is_eof()
+                && !matches!(self.peek(0).kind, TokenKind::Dedent)
+            {
+                self.pos += 1;
             }
             self.skip_newlines();
         }
@@ -175,7 +182,13 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 self.pos += 1;
-                Some(Type::Group(name))
+                if name == "list" && matches!(self.peek(0).kind, TokenKind::Of) {
+                    self.pos += 1;
+                    let inner = self.parse_type()?;
+                    Some(Type::List(Box::new(inner)))
+                } else {
+                    Some(Type::Group(name))
+                }
             }
             _ => {
                 self.diags.push(
@@ -562,10 +575,14 @@ impl<'a> Parser<'a> {
         let mut statements = Vec::new();
         self.skip_newlines();
         while !self.is_eof() {
+            let before = self.pos;
             if let Some(stmt) = self.parse_stmt() {
                 statements.push(stmt);
             } else {
                 self.sync_line();
+            }
+            if self.pos == before && !self.is_eof() {
+                self.pos += 1;
             }
             self.skip_newlines();
         }
