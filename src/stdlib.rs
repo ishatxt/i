@@ -144,6 +144,7 @@ impl RuntimeDecls {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinKind {
     WriteFile,
     AppendFile,
